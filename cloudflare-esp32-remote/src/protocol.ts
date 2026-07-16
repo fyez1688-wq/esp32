@@ -14,7 +14,7 @@ export const READ_ONLY_ACTIONS = new Set([
   "ble.scan",
   "settings.get"
 ]);
-export const WRITE_ACTIONS = new Set(["wifi.autoConnect.set", "ble.save"]);
+export const WRITE_ACTIONS = new Set(["wifi.autoConnect.set", "ble.save", "wifi.connect"]);
 
 export interface DeviceAuthMessage {
   type: "device.auth";
@@ -34,6 +34,8 @@ export interface RequestMessage {
   protocolVersion: number;
   payload: Record<string, unknown>;
   operationId?: string;
+  clientStartedAt?: number;
+  clientDeadline?: number;
 }
 
 export interface ResponseMessage {

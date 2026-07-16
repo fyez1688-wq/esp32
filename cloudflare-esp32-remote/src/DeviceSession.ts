@@ -241,7 +241,7 @@ export class DeviceSession extends DurableObject<Env> {
         await this.ctx.storage.put<OperationRecord>(OPERATION_PREFIX + pending.operationId, {
           operationId: pending.operationId, deviceId: attachment.deviceId, action: pending.action,
           state: rolledBack ? "rolled_back" : "committed", targetSsid: previous?.targetSsid,
-          createdAt: previous?.createdAt ?? now, updatedAt: now, startedAt: previous?.startedAt, validationDeadline: previous?.validationDeadline, expectedDisconnect: pending.action === "wifi.connect",
+          createdAt: previous?.createdAt ?? now, updatedAt: now, startedAt: previous?.startedAt, validationDeadline: previous?.validationDeadline, clientStartedAt: previous?.clientStartedAt, clientDeadline: previous?.clientDeadline, serverAcceptedAt: previous?.serverAcceptedAt, expectedDisconnect: pending.action === "wifi.connect",
           message: rolledBack ? "新WiFi连接失败，已恢复原网络" : "操作完成", result: typeof message.data === "object" ? message.data as Record<string, unknown> : undefined,
           expiresAt: now + 20 * 60_000, response
         });
@@ -329,10 +329,13 @@ export class DeviceSession extends DurableObject<Env> {
     if (isWrite && requestMessage.action === "wifi.connect") {
       const payload = requestMessage.payload as Record<string, unknown>;
       const now = Date.now();
+      const clientStartedAt = typeof requestMessage.clientStartedAt === "number" ? requestMessage.clientStartedAt : undefined;
+      const clientDeadline = typeof requestMessage.clientDeadline === "number" ? requestMessage.clientDeadline : undefined;
+      const validClientWindow = clientStartedAt !== undefined && clientDeadline !== undefined && Math.abs((clientDeadline - clientStartedAt) - 10_000) <= 1_000;
       await this.ctx.storage.put<OperationRecord>(OPERATION_PREFIX + requestMessage.operationId, {
         operationId: requestMessage.operationId!, deviceId: attachment.deviceId, action: requestMessage.action,
         state: "accepted", targetSsid: typeof payload.ssid === "string" ? payload.ssid : undefined,
-        createdAt: now, updatedAt: now, startedAt: now, validationDeadline: now + 10_000, expectedDisconnect: true, message: "操作已接受，准备切换网络",
+        createdAt: now, updatedAt: now, startedAt: now, validationDeadline: now + 10_000, clientStartedAt: validClientWindow ? clientStartedAt : undefined, clientDeadline: validClientWindow ? clientDeadline : undefined, serverAcceptedAt: now, expectedDisconnect: true, message: "操作已接受，准备切换网络",
         expiresAt: now + 20 * 60_000
       });
     }

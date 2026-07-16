@@ -49,6 +49,9 @@ export interface OperationRecord {
   updatedAt: number;
   startedAt?: number;
   validationDeadline?: number;
+  clientStartedAt?: number;
+  clientDeadline?: number;
+  serverAcceptedAt?: number;
   expectedDisconnect: boolean;
   message?: string;
   result?: Record<string, unknown>;
