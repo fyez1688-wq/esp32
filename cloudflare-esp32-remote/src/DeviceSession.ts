@@ -5,11 +5,13 @@ import {
   MAX_PENDING_REQUESTS,
   PROTOCOL_VERSION,
   READ_ONLY_ACTIONS,
+  WRITE_ACTIONS,
   SCAN_REQUEST_TIMEOUT_MS,
   errorResponse,
   isRequestMessage,
   normalizeDeviceAuthMessage,
   parseJsonMessage,
+  type RequestMessage,
   utf8Size
 } from "./protocol";
 import { verifyDeviceSignature } from "./auth";
@@ -17,12 +19,14 @@ import type {
   DeviceStatusRecord,
   Env,
   PendingRequest,
-  SocketAttachment
+  SocketAttachment,
+  OperationRecord
 } from "./types";
 
 const STATUS_KEY = "device:status";
 const NONCE_KEY = "device:nonces";
 const PENDING_PREFIX = "pending:";
+const OPERATION_PREFIX = "operation:";
 const DEVICE_AUTH_SKEW_SECONDS = 60;
 const NONCE_TTL_MS = 2 * 60_000;
 const MAX_NONCES = 256;
@@ -46,6 +50,7 @@ export class DeviceSession extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/state") return this.stateResponse();
+    if (url.pathname.startsWith("/operation/")) return this.operationResponse(decodeURIComponent(url.pathname.slice(11)));
     if (url.pathname !== "/connect" || request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
@@ -123,12 +128,15 @@ export class DeviceSession extends DurableObject<Env> {
     let nextAlarm = Number.POSITIVE_INFINITY;
     for (const [key, item] of pending) {
       if (item.expiresAt <= now) {
-        this.sendToConnection(item.browserConnectionId, errorResponse(item.requestId, this.deviceId(), "REQUEST_TIMEOUT", "设备请求超时"));
+        if (item.state === "cancel_requested") this.sendToConnection(item.browserConnectionId, { type: "request.cancelled", deviceId: this.deviceId(), targetRequestId: item.requestId, ok: false, error: { code: "CANCEL_TIMEOUT", message: "cancel confirmation timed out" } });
+        else this.sendToConnection(item.browserConnectionId, errorResponse(item.requestId, this.deviceId(), "REQUEST_TIMEOUT", "设备请求超时"));
         await this.ctx.storage.delete(key);
       } else {
         nextAlarm = Math.min(nextAlarm, item.expiresAt);
       }
     }
+    const operations = await this.ctx.storage.list<OperationRecord>({ prefix: OPERATION_PREFIX });
+    for (const [key, item] of operations) if (item.expiresAt <= now) await this.ctx.storage.delete(key);
     if (Number.isFinite(nextAlarm)) await this.ctx.storage.setAlarm(nextAlarm);
   }
 
@@ -181,6 +189,15 @@ export class DeviceSession extends DurableObject<Env> {
     message: Record<string, unknown>
   ): Promise<void> {
     if (message.deviceId !== attachment.deviceId) return this.close(socket, 4003, "Device identity changed");
+    if (message.type === "request.cancelled" && typeof message.targetRequestId === "string") {
+      const cancelKey = PENDING_PREFIX + message.targetRequestId;
+      const pending = await this.ctx.storage.get<PendingRequest>(cancelKey);
+      if (!pending || pending.state !== "cancel_requested") return;
+      this.sendToConnection(pending.browserConnectionId, message);
+      await this.ctx.storage.delete(cancelKey);
+      await this.scheduleNextAlarm();
+      return;
+    }
     if (message.type === "device.heartbeat") {
       const info = this.safeDeviceInfo(message);
       const status: DeviceStatusRecord = { lastSeen: Date.now(), protocolVersion: attachment.protocolVersion, info };
@@ -191,8 +208,16 @@ export class DeviceSession extends DurableObject<Env> {
     if (message.type === "response" && typeof message.requestId === "string") {
       const key = PENDING_PREFIX + message.requestId;
       const pending = await this.ctx.storage.get<PendingRequest>(key);
-      if (!pending) return;
-      this.sendToConnection(pending.browserConnectionId, message);
+      if (!pending || pending.state === "cancel_requested" || pending.state === "cancelled") return;
+      pending.state = "completed";
+      const response = { ...message, ...(pending.operationId ? { operationId: pending.operationId } : {}) } as Record<string, unknown>;
+      this.sendToConnection(pending.browserConnectionId, response);
+      if (pending.operationId) {
+        await this.ctx.storage.put<OperationRecord>(OPERATION_PREFIX + pending.operationId, {
+          operationId: pending.operationId, action: pending.action, expiresAt: Date.now() + 10 * 60_000, response
+        });
+        await this.ctx.storage.setAlarm(Date.now() + 10 * 60_000);
+      }
       await this.ctx.storage.delete(key);
       await this.scheduleNextAlarm();
       return;
@@ -217,32 +242,62 @@ export class DeviceSession extends DurableObject<Env> {
     if (!this.consumeRateLimit(socket, attachment)) {
       return this.sendProtocolError(socket, "DEVICE_BUSY", "请求过于频繁");
     }
-    if (!isRequestMessage(message) || message.deviceId !== attachment.deviceId) {
+    if ((message.type === "request.cancel" && message.deviceId !== attachment.deviceId) || (message.type !== "request.cancel" && (!isRequestMessage(message) || message.deviceId !== attachment.deviceId))) {
       return this.sendProtocolError(socket, "INVALID_ARGUMENT", "请求格式错误");
     }
-    if (!READ_ONLY_ACTIONS.has(message.action)) {
-      return this.send(socket, errorResponse(message.requestId, attachment.deviceId, "ACTION_NOT_SUPPORTED", "当前阶段不支持此操作"));
+    if (message.type === "request.cancel") {
+      const target = message.targetRequestId;
+      if (typeof target !== "string" || !/^req-[A-Za-z0-9_-]{8,128}$/.test(target)) return this.send(socket, { type: "request.cancelled", deviceId: attachment.deviceId, targetRequestId: String(target ?? ""), ok: false, error: { code: "INVALID_ARGUMENT", message: "targetRequestId invalid" } });
+      const key = PENDING_PREFIX + target;
+      const pending = await this.ctx.storage.get<PendingRequest>(key);
+      if (!pending) return this.send(socket, { type: "request.cancelled", deviceId: attachment.deviceId, targetRequestId: target, ok: false, error: { code: "REQUEST_NOT_FOUND", message: "request not found or already finished" } });
+      if (pending.browserConnectionId !== attachment.connectionId) return this.send(socket, { type: "request.cancelled", deviceId: attachment.deviceId, targetRequestId: target, ok: false, error: { code: "CANCEL_FORBIDDEN", message: "request belongs to another browser" } });
+      if (pending.state !== "pending") return this.send(socket, { type: "request.cancelled", deviceId: attachment.deviceId, targetRequestId: target, ok: false, error: { code: "REQUEST_ALREADY_FINISHED", message: "request already finished" } });
+      if (pending.action !== "wifi.scan" && pending.action !== "ble.scan") { await this.ctx.storage.delete(key); return this.send(socket, { type: "request.cancelled", deviceId: attachment.deviceId, targetRequestId: target, ok: true, data: { cancelled: true, operationStopped: false } }); }
+      pending.state = "cancel_requested"; pending.expiresAt = Date.now() + 5000; pending.timeoutAt = pending.expiresAt; await this.ctx.storage.put(key, pending); await this.ctx.storage.setAlarm(pending.expiresAt);
+      const device = this.deviceSocket();
+      if (!device) { await this.ctx.storage.delete(key); return this.send(socket, { type: "request.cancelled", deviceId: attachment.deviceId, targetRequestId: target, ok: false, error: { code: "DEVICE_OFFLINE", message: "device offline" } }); }
+      this.send(device, { type: "request.cancel", deviceId: attachment.deviceId, targetRequestId: target, reason: typeof message.reason === "string" ? message.reason.slice(0, 32) : "module_closed" }); return;
+    }
+    const requestMessage = message as unknown as RequestMessage;
+    const isWrite = WRITE_ACTIONS.has(requestMessage.action);
+    if (!READ_ONLY_ACTIONS.has(requestMessage.action) && !isWrite) {
+      return this.send(socket, errorResponse(requestMessage.requestId, attachment.deviceId, "ACTION_NOT_SUPPORTED", "当前阶段不支持此操作"));
+    }
+    if (isWrite && (typeof requestMessage.operationId !== "string" || !/^op-[A-Za-z0-9_-]{8,128}$/.test(requestMessage.operationId))) {
+      return this.send(socket, errorResponse(requestMessage.requestId, attachment.deviceId, "INVALID_ARGUMENT", "operationId invalid"));
+    }
+    if (isWrite) {
+      const existing = await this.ctx.storage.get<OperationRecord>(OPERATION_PREFIX + requestMessage.operationId);
+      if (existing && existing.expiresAt > Date.now()) {
+        return this.send(socket, { ...existing.response, requestId: requestMessage.requestId, operationId: requestMessage.operationId });
+      }
     }
     const device = this.deviceSocket();
-    if (!device) return this.send(socket, errorResponse(message.requestId, attachment.deviceId, "DEVICE_OFFLINE", "设备离线"));
+    if (!device) return this.send(socket, errorResponse(requestMessage.requestId, attachment.deviceId, "DEVICE_OFFLINE", "设备离线"));
     const pendingItems = await this.ctx.storage.list<PendingRequest>({ prefix: PENDING_PREFIX, limit: MAX_PENDING_REQUESTS + 1 });
     if (pendingItems.size >= MAX_PENDING_REQUESTS) {
-      return this.send(socket, errorResponse(message.requestId, attachment.deviceId, "DEVICE_BUSY", "等待中的请求过多"));
+      return this.send(socket, errorResponse(requestMessage.requestId, attachment.deviceId, "DEVICE_BUSY", "等待中的请求过多"));
     }
-    const key = PENDING_PREFIX + message.requestId;
+    const key = PENDING_PREFIX + requestMessage.requestId;
     if (await this.ctx.storage.get(key)) {
-      return this.send(socket, errorResponse(message.requestId, attachment.deviceId, "INVALID_ARGUMENT", "requestId 已存在"));
+      return this.send(socket, errorResponse(requestMessage.requestId, attachment.deviceId, "INVALID_ARGUMENT", "requestId 已存在"));
     }
-    const timeout = message.action.endsWith(".scan") ? SCAN_REQUEST_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS;
+    const timeout = requestMessage.action.endsWith(".scan") ? SCAN_REQUEST_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS;
     const pending: PendingRequest = {
-      requestId: message.requestId,
+      requestId: requestMessage.requestId,
       browserConnectionId: attachment.connectionId,
-      action: message.action,
+      deviceId: attachment.deviceId,
+      action: requestMessage.action,
+      operationId: isWrite ? requestMessage.operationId : undefined,
+      createdAt: Date.now(),
+      state: "pending",
+      timeoutAt: Date.now() + timeout,
       expiresAt: Date.now() + timeout
     };
     await this.ctx.storage.put(key, pending);
     await this.scheduleNextAlarm();
-    this.send(device, message);
+    this.send(device, requestMessage);
   }
 
   private async stateResponse(): Promise<Response> {
@@ -254,6 +309,13 @@ export class DeviceSession extends DurableObject<Env> {
       protocolVersion: this.deviceSocketAttachment()?.protocolVersion ?? status?.protocolVersion ?? null,
       info: status?.info ?? {}
     });
+  }
+
+  private async operationResponse(operationId: string): Promise<Response> {
+    if (!/^op-[A-Za-z0-9_-]{8,128}$/.test(operationId)) return Response.json({ error: "INVALID_ARGUMENT" }, { status: 400 });
+    const record = await this.ctx.storage.get<OperationRecord>(OPERATION_PREFIX + operationId);
+    if (!record || record.expiresAt <= Date.now()) return Response.json({ operationId, status: "pending" });
+    return Response.json({ operationId, status: (record.response.ok === true ? "committed" : "failed"), response: record.response });
   }
 
   private async sendStateToBrowser(socket: WebSocket): Promise<void> {

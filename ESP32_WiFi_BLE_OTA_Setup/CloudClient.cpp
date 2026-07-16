@@ -308,8 +308,12 @@ void CloudClient::handleText(const char *payload, size_t length) {
     } else if (socket_) socket_->disconnect();
     return;
   }
-  if (type != "request" || !authenticated_ || !requestHandler_) return;
+  if ((type != "request" && type != "request.cancel") || !authenticated_ || !requestHandler_) return;
   String requestId, action;
+  if (type == "request.cancel") {
+    requestHandler_("cancel", "request.cancel", payload, length);
+    return;
+  }
   if (!CloudProtocol::readString(payload, length, "requestId", requestId) ||
       !CloudProtocol::readString(payload, length, "action", action)) return;
   requestHandler_(requestId.c_str(), action.c_str(), payload, length);
@@ -343,11 +347,20 @@ bool CloudClient::sendJson(const char *json, size_t length) {
 
 bool CloudClient::sendResponse(const char *requestId, bool ok, const String &dataOrError,
                                const char *errorCode) {
+  return sendResponse(requestId, nullptr, ok, dataOrError, errorCode);
+}
+
+bool CloudClient::sendResponse(const char *requestId, const char *operationId, bool ok,
+                               const String &dataOrError, const char *errorCode) {
   if (!requestId || !authenticated_) return false;
   String message;
   message.reserve(min<size_t>(CloudProtocol::MAX_MESSAGE_BYTES, dataOrError.length() + 180));
   message = "{\"type\":\"response\",\"requestId\":\"";
   message += requestId;
+  if (operationId && *operationId) {
+    message += "\",\"operationId\":\"";
+    message += operationId;
+  }
   message += "\",\"deviceId\":\"";
   message += config_.deviceId;
   message += "\",\"ok\":";
@@ -391,6 +404,32 @@ bool CloudClient::sendChunk(const char *requestId, uint16_t chunkIndex, bool fin
   message += "}}";
   if (message.length() > CloudProtocol::MAX_MESSAGE_BYTES) return false;
   bool sent = sendJson(message.c_str(), message.length());
+  message = "";
+  return sent;
+}
+
+bool CloudClient::sendCancelled(const char *targetRequestId, bool ok, bool operationStopped,
+                                const char *errorCode, const char *errorMessage) {
+  if (!targetRequestId || !authenticated_) return false;
+  String message = "{\"type\":\"request.cancelled\",\"deviceId\":\"";
+  message += config_.deviceId;
+  message += "\",\"targetRequestId\":\"";
+  message += targetRequestId;
+  message += "\",\"ok\":";
+  message += ok ? "true" : "false";
+  if (ok) {
+    message += ",\"data\":{\"cancelled\":true,\"operationStopped\":";
+    message += operationStopped ? "true" : "false";
+    message += "}";
+  } else {
+    message += ",\"error\":{\"code\":\"";
+    message += errorCode ? errorCode : "REQUEST_NOT_FOUND";
+    message += "\",\"message\":\"";
+    message += errorMessage ? errorMessage : "request not found";
+    message += "\"}";
+  }
+  message += '}';
+  bool sent = message.length() <= CloudProtocol::MAX_MESSAGE_BYTES && sendJson(message.c_str(), message.length());
   message = "";
   return sent;
 }

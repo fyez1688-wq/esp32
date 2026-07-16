@@ -11,8 +11,10 @@ export const READ_ONLY_ACTIONS = new Set([
   "storage.get",
   "wifi.saved.list",
   "wifi.scan",
-  "ble.scan"
+  "ble.scan",
+  "settings.get"
 ]);
+export const WRITE_ACTIONS = new Set(["wifi.autoConnect.set", "ble.save"]);
 
 export interface DeviceAuthMessage {
   type: "device.auth";
@@ -31,6 +33,7 @@ export interface RequestMessage {
   timestamp: number;
   protocolVersion: number;
   payload: Record<string, unknown>;
+  operationId?: string;
 }
 
 export interface ResponseMessage {
@@ -103,6 +106,10 @@ export function isRequestMessage(value: Record<string, unknown>): value is Recor
     typeof value.timestamp === "number" && Number.isInteger(value.timestamp) &&
     value.protocolVersion === PROTOCOL_VERSION &&
     value.payload !== null && typeof value.payload === "object" && !Array.isArray(value.payload);
+}
+
+export function isValidOperationId(value: unknown): value is string {
+  return typeof value === "string" && /^op-[A-Za-z0-9_-]{8,128}$/.test(value);
 }
 
 export function errorResponse(

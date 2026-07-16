@@ -29,8 +29,20 @@ export interface SocketAttachment {
 export interface PendingRequest {
   requestId: string;
   browserConnectionId: string;
+  deviceId: string;
+  action: string;
+  operationId?: string;
+  createdAt: number;
+  state: "pending" | "cancel_requested" | "completed" | "cancelled";
+  timeoutAt: number;
+  expiresAt: number;
+}
+
+export interface OperationRecord {
+  operationId: string;
   action: string;
   expiresAt: number;
+  response: Record<string, unknown>;
 }
 
 export interface DeviceStatusRecord {
@@ -53,6 +65,14 @@ export type ErrorCode =
   | "REQUEST_TIMEOUT"
   | "ACTION_NOT_SUPPORTED"
   | "DEVICE_BUSY"
+  | "REQUEST_NOT_FOUND"
+  | "REQUEST_ALREADY_FINISHED"
+  | "REQUEST_NOT_CANCELLABLE"
+  | "REQUEST_CANCELLED"
+  | "CANCEL_TIMEOUT"
+  | "CANCEL_FORBIDDEN"
+  | "OPERATION_DUPLICATE"
+  | "OPERATION_TIMEOUT"
   | "OTA_BUSY"
   | "WIFI_SCAN_BUSY"
   | "BLE_SCAN_BUSY"

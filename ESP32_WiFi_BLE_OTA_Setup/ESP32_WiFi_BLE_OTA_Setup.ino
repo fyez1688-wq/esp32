@@ -21,6 +21,7 @@
 #include <WebSocketsClient.h>  // Arduino library discovery for CloudClient.cpp
 #endif
 #include "CloudClient.h"
+#include "CloudProtocol.h"
 
 const char *DEFAULT_AP_SSID="ESP32-Setup", *DEFAULT_AP_PASS="12345678", *DEFAULT_AP_IP="192.168.4.1";
 const char *PREF_NAMESPACE="setup", *KEY_ADMIN_USER="admin_user", *KEY_ADMIN_PASS="admin_pass", *KEY_AP_SSID="ap_ssid", *KEY_AP_PASS="ap_pass", *KEY_AP_IP="ap_ip", *KEY_WIFI_ENABLED="wifi_enabled", *KEY_WIFI_COUNT="wifi_count", *KEY_WIFI_SSID="wifi_ssid", *KEY_WIFI_PASS="wifi_pass", *KEY_WIFI_SEC="wifi_sec", *KEY_WIFI_AUTO="wifi_auto", *KEY_BLE_MAC="ble_mac", *KEY_BLE_NAME="ble_name";
@@ -50,7 +51,7 @@ bool bleScanRunning=false,bleResultsReady=false,connectSavedDeviceAfterScan=fals
 volatile bool manualBleConnectRunning=false,manualBleConnectDone=false,manualBleConnectSuccess=false;
 String manualBleAddress; uint8_t bleAttempts=0; uint32_t bleAttemptStarted=0; String bleStatus="not configured";
 enum class RemoteScanType{NONE,WIFI,BLE};
-struct RemoteScanJob{RemoteScanType type=RemoteScanType::NONE;String requestId;uint32_t startedAt=0;}remoteScanJob;
+struct RemoteScanJob{RemoteScanType type=RemoteScanType::NONE;String requestId;uint32_t startedAt=0;bool cancelRequested=false;}remoteScanJob;
 
 uint32_t cloudSecretFingerprint(const String &secret){uint32_t hash=2166136261UL;for(size_t i=0;i<secret.length();++i){hash^=(uint8_t)secret[i];hash*=16777619UL;}return hash;}
 void logCloudSecretMetadata(const char *stage,const String &secret){Serial.printf("[cloud-secret] stage=%s length=%u fingerprint=%08lx\n",stage,(unsigned)secret.length(),(unsigned long)cloudSecretFingerprint(secret));}
@@ -326,12 +327,56 @@ void handleWiFiEnabled(){
 void handleBleScan(){if(manualBleConnectRunning){sendError(409,"BLE connection in progress");return;}if(remoteScanJob.type!=RemoteScanType::NONE){sendError(409,"remote scan in progress");return;}if(wifiScanRunning||cloudClient.isTlsConnecting()){sendError(409,"high memory operation in progress");return;}if(bleScanRunning){sendJson(200,"{\"scanning\":true}");return;}if(!bleResultsReady){startBleScan();if(bleScanRunning)sendJson(200,"{\"scanning\":true}");else sendError(409,"scan unavailable");return;}String j;j.reserve(16+bleCount*110);j='[';for(uint8_t i=0;i<bleCount;i++){if(i)j+=',';j+="{\"name\":\"";j+=jsonEscape(bleName[i]);j+="\",\"mac\":\"";j+=jsonEscape(bleAddress[i]);j+="\",\"rssi\":";j+=String(bleRssi[i]);j+='}';}j+=']';bleResultsReady=false;sendJson(200,j);}
 void handleBleSave(){if(!server.hasArg("mac")){sendError(400,"MAC required");return;}savedBleAddress=server.arg("mac");savedBleName=server.arg("name");saveBleSettings();bleAttempts=0;bleConnectPending=false;if(startManualBleConnection())sendJson(200,"{\"ok\":true,\"message\":\"BLE device saved; connecting\"}");else sendError(409,"BLE connection in progress");}
 
-void clearRemoteScanJob(){remoteScanJob.type=RemoteScanType::NONE;remoteScanJob.requestId="";remoteScanJob.startedAt=0;}
+enum class RemoteOperationState:uint8_t{IDLE,VALIDATING,APPLYING,WAITING_NETWORK,WAITING_CLOUD,ROLLING_BACK,SUCCESS,ERROR};
+struct RemoteOperation{bool active=false;String requestId;String operationId;String action;RemoteOperationState state=RemoteOperationState::IDLE;uint32_t startedAt=0;uint32_t deadline=0;};
+struct RemoteOperationCache{String operationId;String data;String error;String errorCode;uint32_t savedAt=0;bool ok=false;};
+RemoteOperation remoteOperation;
+RemoteOperationCache remoteOperationCache[8];uint8_t remoteOperationCacheNext=0;
+bool readJsonBoolField(const char *json,size_t length,const char *key,bool &value){if(!json||!key)return false;String needle="\"";needle+=key;needle+="\"";const char *p=strstr(json,needle.c_str()),*end=json+length;if(!p||p>=end)return false;p+=needle.length();while(p<end&&isspace((unsigned char)*p))++p;if(p>=end||*p++!=':')return false;while(p<end&&isspace((unsigned char)*p))++p;if(p+4<=end&&strncmp(p,"true",4)==0){value=true;return true;}if(p+5<=end&&strncmp(p,"false",5)==0){value=false;return true;}return false;}
+bool validBleAddress(const String &address){if(address.length()!=17)return false;for(uint8_t i=0;i<17;i++){if(i%3==2){if(address[i]!=':')return false;}else if(!isxdigit((unsigned char)address[i]))return false;}return true;}
+int findRemoteOperation(const String &operationId){uint32_t now=millis();for(uint8_t i=0;i<8;i++)if(!remoteOperationCache[i].operationId.isEmpty()&&now-remoteOperationCache[i].savedAt<=10UL*60UL*1000UL&&remoteOperationCache[i].operationId==operationId)return i;return -1;}
+void cacheRemoteOperation(const String &operationId,bool ok,const String &data,const String &error,const String &errorCode){RemoteOperationCache &entry=remoteOperationCache[remoteOperationCacheNext++%8];entry.operationId=operationId;entry.ok=ok;entry.data=data;entry.error=error;entry.errorCode=errorCode;entry.savedAt=millis();}
+String buildRemoteSettingsJson(){String j;j.reserve(320);j="{\"username\":\"";j+=jsonEscape(adminUser);j+="\",\"hotspotSsid\":\"";j+=jsonEscape(apSsid);j+="\",\"localIp\":\"";j+=jsonEscape(apIpString);j+="\",\"wifiEnabled\":";j+=wifiStaEnabled?"true":"false";j+=",\"cloudEnabled\":";j+=cloudConfig.enabled?"true":"false";j+=",\"deviceId\":\"";j+=jsonEscape(cloudConfig.deviceId);j+="\",\"cloudHost\":\"";j+=jsonEscape(cloudConfig.host);j+="\",\"hasLoginPassword\":true,\"hasHotspotPassword\":";j+=apPassword.isEmpty()?"false":"true";j+=",\"hasDeviceSecret\":";j+=cloudConfig.deviceSecret.isEmpty()?"false":"true";j+='}';return j;}
+
+void clearRemoteScanJob(){remoteScanJob.type=RemoteScanType::NONE;remoteScanJob.requestId="";remoteScanJob.startedAt=0;remoteScanJob.cancelRequested=false;}
 void sendRemoteWifiChunks(const char *requestId,int count){const uint8_t batchSize=5;uint16_t chunk=0;if(count==0){cloudClient.sendChunk(requestId,0,true,"[]");return;}for(int start=0;start<count;start+=batchSize){String items;items.reserve(32+batchSize*112);items='[';int end=min(count,start+batchSize);for(int i=start;i<end;i++){if(i>start)items+=',';items+="{\"ssid\":\"";items+=jsonEscape(WiFi.SSID(i));items+="\",\"rssi\":";items+=String(WiFi.RSSI(i));items+=",\"encrypted\":";items+=WiFi.encryptionType(i)!=WIFI_AUTH_OPEN?"true":"false";items+=",\"channel\":";items+=String(WiFi.channel(i));items+='}';}items+=']';cloudClient.sendChunk(requestId,chunk++,end>=count,items);items="";}}
 void sendRemoteBleChunks(const char *requestId){const uint8_t batchSize=5;uint16_t chunk=0;if(bleCount==0){cloudClient.sendChunk(requestId,0,true,"[]");return;}for(uint8_t start=0;start<bleCount;start+=batchSize){String items;items.reserve(32+batchSize*110);items='[';uint8_t end=min((uint8_t)bleCount,(uint8_t)(start+batchSize));for(uint8_t i=start;i<end;i++){if(i>start)items+=',';items+="{\"name\":\"";items+=jsonEscape(bleName[i]);items+="\",\"mac\":\"";items+=jsonEscape(bleAddress[i]);items+="\",\"rssi\":";items+=String(bleRssi[i]);items+='}';}items+=']';cloudClient.sendChunk(requestId,chunk++,end>=bleCount,items);items="";}}
-void handleCloudRequest(const char *requestId,const char *action,const char *,size_t){
-  if(!requestId||!action)return;
+void handleCloudRequest(const char *requestId,const char *action,const char *json,size_t length){
+  if(!action)return;
+  if(strcmp(action,"request.cancel")==0){
+    String target; if(!CloudProtocol::readString(json,length,"targetRequestId",target)||target.length()<12||target.length()>128){return;}
+    if(remoteScanJob.type==RemoteScanType::WIFI&&remoteScanJob.requestId==target){
+      remoteScanJob.cancelRequested=true;esp_wifi_scan_stop();WiFi.scanDelete();wifiScanRunning=false;String old=remoteScanJob.requestId;clearRemoteScanJob();cloudClient.sendCancelled(old.c_str(),true,true);return;
+    }
+    if(remoteScanJob.type==RemoteScanType::BLE&&remoteScanJob.requestId==target){
+      remoteScanJob.cancelRequested=true;if(bleScan)bleScan->stop();if(bleScan)bleScan->clearResults();bleScanRunning=false;bleResultsReady=false;String old=remoteScanJob.requestId;clearRemoteScanJob();cloudClient.sendCancelled(old.c_str(),true,true);return;
+    }
+    cloudClient.sendCancelled(target.c_str(),false,false,"REQUEST_NOT_FOUND","request not found or already finished");return;
+  }
   if(otaBusy()){cloudClient.sendResponse(requestId,false,"OTA is in progress","OTA_BUSY");return;}
+  String operationId;
+  const bool isWrite=!strcmp(action,"wifi.autoConnect.set")||!strcmp(action,"ble.save");
+  if(isWrite&&!CloudProtocol::readString(json,length,"operationId",operationId)){cloudClient.sendResponse(requestId,false,"operationId is required","INVALID_ARGUMENT");return;}
+  if(isWrite){
+    int cached=findRemoteOperation(operationId);
+    if(cached>=0){RemoteOperationCache &c=remoteOperationCache[cached];cloudClient.sendResponse(requestId,operationId.c_str(),c.ok,c.ok?c.data:c.error,c.ok?nullptr:c.errorCode.c_str());return;}
+    if(remoteOperation.active){cloudClient.sendResponse(requestId,operationId.c_str(),false,"Another modification is in progress","DEVICE_BUSY");return;}
+    remoteOperation={true,String(requestId),operationId,String(action),RemoteOperationState::VALIDATING,millis(),millis()+15000};
+  }
+  auto finishWrite=[&](bool ok,const String &data,const String &error,const char *code){if(isWrite){cacheRemoteOperation(operationId,ok,data,error,code?String(code):String());remoteOperation={};cloudClient.sendResponse(requestId,operationId.c_str(),ok,ok?data:error,ok?nullptr:code);}else cloudClient.sendResponse(requestId,ok,ok?data:error,ok?nullptr:code);};
+  if(strcmp(action,"settings.get")==0){cloudClient.sendResponse(requestId,true,buildRemoteSettingsJson());return;}
+  if(strcmp(action,"wifi.autoConnect.set")==0){
+    String ssid;bool enabled=false;if(!CloudProtocol::readString(json,length,"ssid",ssid)||!readJsonBoolField(json,length,"enabled",enabled)){finishWrite(false,"","Invalid payload","INVALID_ARGUMENT");return;}
+    int index=findSavedWifi(ssid);if(index<0){finishWrite(false,"","Saved network not found","INVALID_ARGUMENT");return;}
+    remoteOperation.state=RemoteOperationState::APPLYING;savedWifiNetworks[index].autoConnect=enabled;persistSavedWifiList();if(stationConnectedTo(ssid))WiFi.setAutoReconnect(enabled);
+    String data="{\"ssid\":\"";data+=jsonEscape(ssid);data+="\",\"autoConnect\":";data+=enabled?"true":"false";data+='}';finishWrite(true,data,"",nullptr);return;
+  }
+  if(strcmp(action,"ble.save")==0){
+    String address,name;if(!CloudProtocol::readString(json,length,"address",address)||!CloudProtocol::readString(json,length,"name",name)||!validBleAddress(address)){finishWrite(false,"","Invalid BLE address","INVALID_ARGUMENT");return;}
+    bool known=false;for(uint8_t i=0;i<bleCount;i++)if(bleAddress[i].equalsIgnoreCase(address)){known=true;break;}if(!known){finishWrite(false,"","BLE address was not found in the latest scan","INVALID_ARGUMENT");return;}
+    if(bleScanRunning||manualBleConnectRunning){finishWrite(false,"","BLE is busy","DEVICE_BUSY");return;}
+    remoteOperation.state=RemoteOperationState::APPLYING;savedBleAddress=address;savedBleName=name;saveBleSettings();String data="{\"saved\":true,\"address\":\"";data+=jsonEscape(address);data+="\",\"name\":\"";data+=jsonEscape(name);data+='}';finishWrite(true,data,"",nullptr);return;
+  }
   if(strcmp(action,"system.status")==0){cloudClient.sendResponse(requestId,true,buildSystemStatusJson(true));return;}
   if(strcmp(action,"storage.get")==0){cloudClient.sendResponse(requestId,true,buildStorageJson());return;}
   if(strcmp(action,"wifi.saved.list")==0){cloudClient.sendResponse(requestId,true,buildSavedWifiListJson());return;}
@@ -344,7 +389,7 @@ void handleCloudRequest(const char *requestId,const char *action,const char *,si
     if(remoteScanJob.type!=RemoteScanType::NONE||wifiScanRunning||bleScanRunning||manualBleConnectRunning){cloudClient.sendResponse(requestId,false,"BLE scan is busy","BLE_SCAN_BUSY");return;}
     remoteScanJob.type=RemoteScanType::BLE;remoteScanJob.requestId=requestId;remoteScanJob.startedAt=millis();startBleScan();if(!bleScanRunning){clearRemoteScanJob();cloudClient.sendResponse(requestId,false,"BLE scan unavailable","DEVICE_BUSY");}return;
   }
-  cloudClient.sendResponse(requestId,false,"Action is not supported","ACTION_NOT_SUPPORTED");
+  if(isWrite)finishWrite(false,"","Action is not supported","ACTION_NOT_SUPPORTED");else cloudClient.sendResponse(requestId,false,"Action is not supported","ACTION_NOT_SUPPORTED");
 }
 void updateCloudRemoteActions(){
   if(remoteScanJob.type==RemoteScanType::NONE)return;
