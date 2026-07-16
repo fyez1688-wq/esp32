@@ -90,6 +90,15 @@ void CloudClient::stop() {
   transportConnected_ = false;
   authenticated_ = false;
   releasePending_ = false;
+  reconnectAttempt_ = 0;
+  reconnectAt_ = millis();
+}
+
+void CloudClient::startImmediate() {
+  reconnectAttempt_ = 0;
+  reconnectAt_ = millis();
+  releasePending_ = false;
+  Serial.println("[remote-wifi] clearing cloud reconnect backoff");
 }
 
 bool CloudClient::configReady() const {

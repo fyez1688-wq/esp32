@@ -35,6 +35,7 @@ class CloudClient {
   void begin(const CloudClientConfig &config, RequestHandler handler = nullptr);
   void configure(const CloudClientConfig &config);
   void stop();
+  void startImmediate();
   void loop();
   bool isTransportConnected() const { return transportConnected_; }
   bool isAuthenticated() const { return authenticated_; }
@@ -96,6 +97,7 @@ class CloudClient {
   void begin(const CloudClientConfig &, RequestHandler = nullptr) {}
   void configure(const CloudClientConfig &) {}
   void stop() {}
+  void startImmediate() {}
   void loop() {}
   bool isTransportConnected() const { return false; }
   bool isAuthenticated() const { return false; }
