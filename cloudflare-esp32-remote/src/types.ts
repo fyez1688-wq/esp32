@@ -24,6 +24,7 @@ export interface SocketAttachment {
   authenticatedAt?: number;
   rateWindowStartedAt?: number;
   rateCount?: number;
+  connectionGeneration?: number;
 }
 
 export interface PendingRequest {
@@ -33,16 +34,24 @@ export interface PendingRequest {
   action: string;
   operationId?: string;
   createdAt: number;
-  state: "pending" | "cancel_requested" | "completed" | "cancelled";
+  state: "pending" | "waiting_reconnect" | "cancel_requested" | "completed" | "cancelled";
   timeoutAt: number;
   expiresAt: number;
 }
 
 export interface OperationRecord {
   operationId: string;
+  deviceId: string;
   action: string;
+  state: "accepted" | "applying" | "device_disconnected" | "waiting_reconnect" | "validating_cloud" | "committed" | "rolling_back" | "rolled_back" | "failed" | "timeout";
+  targetSsid?: string;
+  createdAt: number;
+  updatedAt: number;
+  expectedDisconnect: boolean;
+  message?: string;
+  result?: Record<string, unknown>;
   expiresAt: number;
-  response: Record<string, unknown>;
+  response?: Record<string, unknown>;
 }
 
 export interface DeviceStatusRecord {

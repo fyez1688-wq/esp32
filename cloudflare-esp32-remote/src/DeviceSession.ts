@@ -32,11 +32,13 @@ const NONCE_TTL_MS = 2 * 60_000;
 const MAX_NONCES = 256;
 const RATE_WINDOW_MS = 10_000;
 const RATE_LIMIT = 20;
+const TERMINAL_OPERATION_STATES = new Set(["committed", "rolled_back", "failed", "timeout"]);
 
 interface NonceEntry { value: string; expiresAt: number }
 
 export class DeviceSession extends DurableObject<Env> {
   private readonly sessions = new Map<WebSocket, SocketAttachment>();
+  private deviceConnectionGeneration = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -101,11 +103,15 @@ export class DeviceSession extends DurableObject<Env> {
       reason: reason.slice(0, 80),
       wasClean
     });
+    const currentDevice = this.deviceSocketAttachment();
+    const staleDeviceSocket = attachment?.role === "device" && currentDevice !== null &&
+      currentDevice.connectionGeneration !== attachment.connectionGeneration;
     this.sessions.delete(socket);
     if (!attachment) return;
     if (attachment.role === "device") {
+      if (staleDeviceSocket) return;
       await this.recordOffline();
-      await this.failAllPending("DEVICE_OFFLINE", "设备离线");
+      await this.handleDeviceDisconnect();
       this.broadcast({ type: "event", deviceId: attachment.deviceId, event: "device.offline", data: { lastSeen: Date.now() } });
     } else if (attachment.role === "browser") {
       await this.removeBrowserPending(attachment.connectionId);
@@ -116,8 +122,13 @@ export class DeviceSession extends DurableObject<Env> {
     const attachment = this.getAttachment(socket);
     console.warn("websocket error", { role: attachment?.role ?? "unknown" });
     if (attachment?.role === "device") {
+      const currentDevice = this.deviceSocketAttachment();
+      if (currentDevice && currentDevice.connectionGeneration !== attachment.connectionGeneration) {
+        this.sessions.delete(socket);
+        return;
+      }
       this.ctx.waitUntil(this.recordOffline());
-      this.ctx.waitUntil(this.failAllPending("DEVICE_OFFLINE", "设备离线"));
+      this.ctx.waitUntil(this.handleDeviceDisconnect());
     }
     this.sessions.delete(socket);
   }
@@ -163,16 +174,17 @@ export class DeviceSession extends DurableObject<Env> {
       console.warn("device authentication rejected", { reason: "nonce" });
       return this.close(socket, 4003, "Device authentication failed");
     }
-    for (const [existing, existingAttachment] of this.sessions) {
-      if (existing !== socket && existingAttachment.role === "device") this.close(existing, 4001, "Replaced by a new device connection");
-    }
     const authenticated: SocketAttachment = {
       ...attachment,
       role: "device",
       authenticatedAt: Date.now(),
-      protocolVersion: authMessage.protocolVersion
+      protocolVersion: authMessage.protocolVersion,
+      connectionGeneration: Date.now()
     };
     this.updateAttachment(socket, authenticated);
+    for (const [existing, existingAttachment] of this.sessions) {
+      if (existing !== socket && existingAttachment.role === "device") this.close(existing, 4001, "Replaced by a new device connection");
+    }
     const status: DeviceStatusRecord = {
       lastSeen: Date.now(),
       protocolVersion: authMessage.protocolVersion,
@@ -213,9 +225,17 @@ export class DeviceSession extends DurableObject<Env> {
       const response = { ...message, ...(pending.operationId ? { operationId: pending.operationId } : {}) } as Record<string, unknown>;
       this.sendToConnection(pending.browserConnectionId, response);
       if (pending.operationId) {
+        const now = Date.now();
+        const previous = await this.ctx.storage.get<OperationRecord>(OPERATION_PREFIX + pending.operationId);
+        const rolledBack = pending.action === "wifi.connect" && (((message.error as Record<string, unknown> | undefined)?.code === "SETTINGS_ROLLED_BACK") || (message.data && typeof message.data === "object" && (message.data as Record<string, unknown>).status === "rolled_back"));
         await this.ctx.storage.put<OperationRecord>(OPERATION_PREFIX + pending.operationId, {
-          operationId: pending.operationId, action: pending.action, expiresAt: Date.now() + 10 * 60_000, response
+          operationId: pending.operationId, deviceId: attachment.deviceId, action: pending.action,
+          state: rolledBack ? "rolled_back" : "committed", targetSsid: previous?.targetSsid,
+          createdAt: previous?.createdAt ?? now, updatedAt: now, expectedDisconnect: pending.action === "wifi.connect",
+          message: rolledBack ? "新WiFi连接失败，已恢复原网络" : "操作完成", result: typeof message.data === "object" ? message.data as Record<string, unknown> : undefined,
+          expiresAt: now + 20 * 60_000, response
         });
+        this.broadcast({ type: "event", deviceId: attachment.deviceId, event: "operation.update", operationId: pending.operationId, data: { state: rolledBack ? "rolled_back" : "committed", message: rolledBack ? "新WiFi连接失败，已恢复原网络" : "操作完成" } });
         await this.ctx.storage.setAlarm(Date.now() + 10 * 60_000);
       }
       await this.ctx.storage.delete(key);
@@ -270,7 +290,8 @@ export class DeviceSession extends DurableObject<Env> {
     if (isWrite) {
       const existing = await this.ctx.storage.get<OperationRecord>(OPERATION_PREFIX + requestMessage.operationId);
       if (existing && existing.expiresAt > Date.now()) {
-        return this.send(socket, { ...existing.response, requestId: requestMessage.requestId, operationId: requestMessage.operationId });
+        if (existing.response) return this.send(socket, { ...existing.response, requestId: requestMessage.requestId, operationId: requestMessage.operationId });
+        return this.send(socket, { type: "response", requestId: requestMessage.requestId, operationId: requestMessage.operationId, deviceId: attachment.deviceId, ok: true, data: { operationId: requestMessage.operationId, state: existing.state } });
       }
     }
     const device = this.deviceSocket();
@@ -283,7 +304,7 @@ export class DeviceSession extends DurableObject<Env> {
     if (await this.ctx.storage.get(key)) {
       return this.send(socket, errorResponse(requestMessage.requestId, attachment.deviceId, "INVALID_ARGUMENT", "requestId 已存在"));
     }
-    const timeout = requestMessage.action.endsWith(".scan") ? SCAN_REQUEST_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS;
+    const timeout = requestMessage.action.endsWith(".scan") ? SCAN_REQUEST_TIMEOUT_MS : requestMessage.action === "wifi.connect" ? 120_000 : DEFAULT_REQUEST_TIMEOUT_MS;
     const pending: PendingRequest = {
       requestId: requestMessage.requestId,
       browserConnectionId: attachment.connectionId,
@@ -295,6 +316,16 @@ export class DeviceSession extends DurableObject<Env> {
       timeoutAt: Date.now() + timeout,
       expiresAt: Date.now() + timeout
     };
+    if (isWrite && requestMessage.action === "wifi.connect") {
+      const payload = requestMessage.payload as Record<string, unknown>;
+      const now = Date.now();
+      await this.ctx.storage.put<OperationRecord>(OPERATION_PREFIX + requestMessage.operationId, {
+        operationId: requestMessage.operationId!, deviceId: attachment.deviceId, action: requestMessage.action,
+        state: "accepted", targetSsid: typeof payload.ssid === "string" ? payload.ssid : undefined,
+        createdAt: now, updatedAt: now, expectedDisconnect: true, message: "操作已接受，准备切换网络",
+        expiresAt: now + 20 * 60_000
+      });
+    }
     await this.ctx.storage.put(key, pending);
     await this.scheduleNextAlarm();
     this.send(device, requestMessage);
@@ -312,10 +343,11 @@ export class DeviceSession extends DurableObject<Env> {
   }
 
   private async operationResponse(operationId: string): Promise<Response> {
-    if (!/^op-[A-Za-z0-9_-]{8,128}$/.test(operationId)) return Response.json({ error: "INVALID_ARGUMENT" }, { status: 400 });
+    const headers = { "Cache-Control": "no-store" };
+    if (!/^op-[A-Za-z0-9_-]{8,128}$/.test(operationId)) return Response.json({ error: "INVALID_ARGUMENT" }, { status: 400, headers });
     const record = await this.ctx.storage.get<OperationRecord>(OPERATION_PREFIX + operationId);
-    if (!record || record.expiresAt <= Date.now()) return Response.json({ operationId, status: "pending" });
-    return Response.json({ operationId, status: (record.response.ok === true ? "committed" : "failed"), response: record.response });
+    if (!record || record.expiresAt <= Date.now()) return Response.json({ ok: false, error: "OPERATION_NOT_FOUND" }, { status: 404, headers });
+    return Response.json({ ok: true, operation: record }, { headers });
   }
 
   private async sendStateToBrowser(socket: WebSocket): Promise<void> {
@@ -370,9 +402,41 @@ export class DeviceSession extends DurableObject<Env> {
     await this.ctx.storage.deleteAlarm();
   }
 
+  private async handleDeviceDisconnect(): Promise<void> {
+    const pending = await this.ctx.storage.list<PendingRequest>({ prefix: PENDING_PREFIX });
+    const now = Date.now();
+    for (const [key, item] of pending) {
+      if (item.action === "wifi.connect" && item.operationId) {
+        item.state = "waiting_reconnect";
+        item.expiresAt = now + 120_000;
+        await this.ctx.storage.put(key, item);
+        const operation = await this.ctx.storage.get<OperationRecord>(OPERATION_PREFIX + item.operationId);
+        if (operation && !TERMINAL_OPERATION_STATES.has(operation.state)) {
+          operation.state = "waiting_reconnect";
+          operation.updatedAt = now;
+          operation.message = "设备正在切换网络，等待重新上线";
+          operation.expiresAt = now + 20 * 60_000;
+          await this.ctx.storage.put(OPERATION_PREFIX + item.operationId, operation);
+          this.broadcast({ type: "event", deviceId: this.deviceId(), event: "operation.update", operationId: item.operationId, data: { state: operation.state, message: operation.message } });
+        }
+      } else {
+        this.sendToConnection(item.browserConnectionId, errorResponse(item.requestId, this.deviceId(), "DEVICE_OFFLINE", "设备离线"));
+        await this.ctx.storage.delete(key);
+      }
+    }
+    await this.scheduleNextAlarm();
+  }
+
   private async removeBrowserPending(connectionId: string): Promise<void> {
     const pending = await this.ctx.storage.list<PendingRequest>({ prefix: PENDING_PREFIX });
-    for (const [key, item] of pending) if (item.browserConnectionId === connectionId) await this.ctx.storage.delete(key);
+    for (const [key, item] of pending) if (item.browserConnectionId === connectionId) {
+      if (item.action === "wifi.connect" && item.operationId) {
+        item.browserConnectionId = "";
+        await this.ctx.storage.put(key, item);
+      } else {
+        await this.ctx.storage.delete(key);
+      }
+    }
     await this.scheduleNextAlarm();
   }
 
