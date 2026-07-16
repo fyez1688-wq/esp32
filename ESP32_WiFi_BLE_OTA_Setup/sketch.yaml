@@ -3,5 +3,7 @@ profiles:
     fqbn: esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=no_fs,FlashMode=qio
     platforms:
       - platform: esp32:esp32 (3.3.10)
+    libraries:
+      - WebSockets (2.7.2)
 
 default_profile: esp32s3_16m_no_fs

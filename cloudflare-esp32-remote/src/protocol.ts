@@ -1,10 +1,10 @@
 import type { ErrorCode } from "./types";
 
 export const PROTOCOL_VERSION = 1;
-export const MAX_MESSAGE_BYTES = 32 * 1024;
+export const MAX_MESSAGE_BYTES = 8 * 1024;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 export const SCAN_REQUEST_TIMEOUT_MS = 30_000;
-export const MAX_PENDING_REQUESTS = 64;
+export const MAX_PENDING_REQUESTS = 8;
 
 export const READ_ONLY_ACTIONS = new Set([
   "system.status",

@@ -16,15 +16,22 @@
 #include <BLEScan.h>
 #include <esp_wifi.h>
 #include <esp_system.h>
+#include <esp_heap_caps.h>
+#if ENABLE_CLOUD_REMOTE
+#include <WebSocketsClient.h>  // Arduino library discovery for CloudClient.cpp
+#endif
+#include "CloudClient.h"
 
 const char *DEFAULT_AP_SSID="ESP32-Setup", *DEFAULT_AP_PASS="12345678", *DEFAULT_AP_IP="192.168.4.1";
 const char *PREF_NAMESPACE="setup", *KEY_ADMIN_USER="admin_user", *KEY_ADMIN_PASS="admin_pass", *KEY_AP_SSID="ap_ssid", *KEY_AP_PASS="ap_pass", *KEY_AP_IP="ap_ip", *KEY_WIFI_ENABLED="wifi_enabled", *KEY_WIFI_COUNT="wifi_count", *KEY_WIFI_SSID="wifi_ssid", *KEY_WIFI_PASS="wifi_pass", *KEY_WIFI_SEC="wifi_sec", *KEY_WIFI_AUTO="wifi_auto", *KEY_BLE_MAC="ble_mac", *KEY_BLE_NAME="ble_name";
+const char *KEY_CLOUD_ENABLED="cloud_enabled", *KEY_CLOUD_DEVICE_ID="cloud_device_id", *KEY_CLOUD_HOST="cloud_host", *KEY_CLOUD_PORT="cloud_port", *KEY_CLOUD_PATH="cloud_path", *KEY_CLOUD_SECRET="cloud_secret";
 const uint32_t WIFI_JOIN_TIMEOUT_MS=5000, BLE_RETRY_TIMEOUT_MS=300;
 const uint32_t OTA_RECEIVE_TIMEOUT_MS=15000;
 const uint8_t MAX_RETRIES=3, MAX_BLE_DEVICES=15, MAX_SAVED_WIFI=5;
 WebServer server(80); Preferences prefs; BLEScan *bleScan=nullptr; BLEClient *bleClient=nullptr;
 String savedBleAddress,savedBleName;
 String adminUser="admin",adminPass="123456",authToken,apSsid=DEFAULT_AP_SSID,apPassword=DEFAULT_AP_PASS,apIpString=DEFAULT_AP_IP;
+CloudClientConfig cloudConfig; CloudClient cloudClient;
 struct SavedWifi{String ssid,password,security="open";bool autoConnect=true;};
 SavedWifi savedWifiNetworks[MAX_SAVED_WIFI];uint8_t savedWifiCount=0;int8_t activeSavedWifi=-1;
 String bleName[MAX_BLE_DEVICES],bleAddress[MAX_BLE_DEVICES]; int bleRssi[MAX_BLE_DEVICES]; uint8_t bleCount=0;
@@ -32,6 +39,7 @@ bool apStarted=false,wifiStaEnabled=true,wifiScanRunning=false;
 struct PendingApConfig{bool active=false;String ssid,password,ip;uint32_t applyAt=0;}pendingApConfig;
 enum class OtaState{IDLE,RECEIVING,FINALIZING,SUCCESS,ERROR,RESTARTING};
 OtaState otaState=OtaState::IDLE;size_t otaBytesReceived=0,otaTotalBytes=0;String otaErrorMessage;uint32_t otaStateChangedAt=0,otaLastChunkAt=0;bool otaRestartPending=false;uint32_t otaRestartAt=0;
+uint8_t otaLastMemoryPercent=255;
 bool otaUploadAuthorized=false,otaUploadRejected=false;uint16_t otaUploadRejectStatus=0;String otaUploadRejectMessage;
 enum class WifiConnectSource{NONE,LEGACY_SAVE,SAVED_AUTO,SAVED_MANUAL,NEARBY_MANUAL};
 struct WifiConnectJob{bool active=false;WifiConnectSource source=WifiConnectSource::NONE;String ssid,password,security="open";uint32_t startedAt=0;bool silent=false,saveOnSuccess=false,autoOnSuccess=true;int8_t savedIndex=-1;}wifiConnectJob;
@@ -40,6 +48,8 @@ bool autoConnectSavedRunning=false,autoConnectSavedCycleDone=false;uint8_t autoC
 bool bleScanRunning=false,bleResultsReady=false,connectSavedDeviceAfterScan=false,bleConnectPending=false,bleConnecting=false;
 volatile bool manualBleConnectRunning=false,manualBleConnectDone=false,manualBleConnectSuccess=false;
 String manualBleAddress; uint8_t bleAttempts=0; uint32_t bleAttemptStarted=0; String bleStatus="not configured";
+
+void logMemorySnapshot(const char *stage){Serial.printf("[memory] %s heap=%u minHeap=%u largest=%u psram=%u minPsram=%u\n",stage,ESP.getFreeHeap(),ESP.getMinFreeHeap(),heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),ESP.getFreePsram(),ESP.getMinFreePsram());}
 
 String jsonEscape(const String &in){String o; o.reserve(in.length()+8); for(size_t i=0;i<in.length();i++){char c=in[i]; if(c=='\\')o+="\\\\";else if(c=='\"')o+="\\\"";else if(c=='\n')o+="\\n";else if(c=='\r')o+="\\r";else if(c=='\t')o+="\\t";else if((uint8_t)c>=0x20)o+=c;}return o;}
 void sendJson(int statusCode,const String &json){server.send(statusCode,"application/json; charset=utf-8",json);}
@@ -90,8 +100,10 @@ void handleOtaStatus(){uint32_t progress=0;if(otaState==OtaState::SUCCESS||otaSt
 bool validApIPv4(const String &s){if(s.length()<7||s.length()>15)return false;uint8_t parts=0,digits=0;uint16_t value=0;for(size_t i=0;i<=s.length();i++){char c=i<s.length()?s[i]:'.';if(c>='0'&&c<='9'){if(++digits>3)return false;value=value*10+(c-'0');if(value>255)return false;}else if(c=='.'){if(!digits||++parts>4)return false;digits=0;value=0;}else return false;}return parts==4&&s!="0.0.0.0"&&s!="255.255.255.255";}
 void loadCoreSettings(){
   prefs.begin(PREF_NAMESPACE,false);wifiStaEnabled=prefs.getBool(KEY_WIFI_ENABLED,true);savedBleAddress=prefs.getString(KEY_BLE_MAC,"");savedBleName=prefs.getString(KEY_BLE_NAME,"");adminUser=prefs.getString(KEY_ADMIN_USER,"admin");adminPass=prefs.getString(KEY_ADMIN_PASS,"123456");apSsid=prefs.getString(KEY_AP_SSID,DEFAULT_AP_SSID);apPassword=prefs.getString(KEY_AP_PASS,DEFAULT_AP_PASS);apIpString=prefs.getString(KEY_AP_IP,DEFAULT_AP_IP);
+  cloudConfig.enabled=prefs.getBool(KEY_CLOUD_ENABLED,false);cloudConfig.deviceId=prefs.getString(KEY_CLOUD_DEVICE_ID,"esp32-s3-001");cloudConfig.host=prefs.getString(KEY_CLOUD_HOST,"esp32-device.pzq1688.com");cloudConfig.port=prefs.getUShort(KEY_CLOUD_PORT,443);cloudConfig.path=prefs.getString(KEY_CLOUD_PATH,"/ws/device");cloudConfig.deviceSecret=prefs.getString(KEY_CLOUD_SECRET,"");
   if(adminUser.isEmpty()){adminUser="admin";prefs.putString(KEY_ADMIN_USER,adminUser);}if(adminPass.isEmpty()){adminPass="123456";prefs.putString(KEY_ADMIN_PASS,adminPass);}if(apSsid.isEmpty()||apSsid.length()>32){apSsid=DEFAULT_AP_SSID;prefs.putString(KEY_AP_SSID,apSsid);}if(apPassword.length()<8||apPassword.length()>63){apPassword=DEFAULT_AP_PASS;prefs.putString(KEY_AP_PASS,apPassword);}if(!validApIPv4(apIpString)){apIpString=DEFAULT_AP_IP;prefs.putString(KEY_AP_IP,apIpString);}prefs.end();
 }
+void saveCloudSettings(const CloudClientConfig &next,bool replaceSecret){prefs.begin(PREF_NAMESPACE,false);prefs.putBool(KEY_CLOUD_ENABLED,next.enabled);prefs.putString(KEY_CLOUD_DEVICE_ID,next.deviceId);prefs.putString(KEY_CLOUD_HOST,next.host);prefs.putUShort(KEY_CLOUD_PORT,next.port);prefs.putString(KEY_CLOUD_PATH,next.path);if(replaceSecret)prefs.putString(KEY_CLOUD_SECRET,next.deviceSecret);prefs.end();cloudConfig=next;cloudClient.configure(cloudConfig);}
 void saveSystemSettings(const String &newUser,const String &newPass,const String &newApSsid,const String &newApPass,const String &newApIp,bool accountChanged,bool hotspotChanged,bool ipChanged){prefs.begin(PREF_NAMESPACE,false);if(accountChanged){prefs.putString(KEY_ADMIN_USER,newUser);prefs.putString(KEY_ADMIN_PASS,newPass);}if(hotspotChanged){prefs.putString(KEY_AP_SSID,newApSsid);prefs.putString(KEY_AP_PASS,newApPass);}if(ipChanged)prefs.putString(KEY_AP_IP,newApIp);prefs.end();if(accountChanged){adminUser=newUser;adminPass=newPass;}}
 void saveBleSettings(){prefs.begin(PREF_NAMESPACE,false);prefs.putString(KEY_BLE_MAC,savedBleAddress);prefs.putString(KEY_BLE_NAME,savedBleName);prefs.end();}
 void saveWifiEnabledSetting(){prefs.begin(PREF_NAMESPACE,false);prefs.putBool(KEY_WIFI_ENABLED,wifiStaEnabled);prefs.end();}
@@ -103,7 +115,7 @@ void updateApReconfigure(){if(pendingApConfig.active&&(int32_t)(millis()-pending
 bool stationConnected(){return WiFi.status()==WL_CONNECTED;}
 bool stationConnectedTo(const String &ssid){return stationConnected()&&WiFi.SSID()==ssid;}
 void startStationAttempt(const String &ssid,const String &password){WiFi.mode(WIFI_AP_STA);WiFi.setAutoReconnect(false);WiFi.disconnect(false,false);WiFi.begin(ssid.c_str(),password.c_str());}
-void reportStationConnected(){if(!apStarted)startAP();Serial.printf("WiFi connected: %s\n",WiFi.localIP().toString().c_str());Serial.printf("AP IP: %s\n",WiFi.softAPIP().toString().c_str());}
+void reportStationConnected(){if(!apStarted)startAP();Serial.printf("WiFi connected: %s\n",WiFi.localIP().toString().c_str());Serial.printf("AP IP: %s\n",WiFi.softAPIP().toString().c_str());logMemorySnapshot("WiFi connected");}
 void stopSavedWifiAutoConnect(){autoConnectSavedRunning=false;}
 void clearWifiConnectJob(){wifiConnectJob.active=false;wifiConnectJob.source=WifiConnectSource::NONE;wifiConnectJob.password="";}
 void cancelWifiConnectJob(){if(wifiConnectJob.active)WiFi.disconnect(false,false);clearWifiConnectJob();}
@@ -142,8 +154,8 @@ bool startWiFiJoin(const String &ssid,const String &password,const String &secur
   return startWifiConnectJob(source,ssid,password,security,false,!fromSaved,autoOnSuccess,index);
 }
 
-void storeBleResults(BLEScanResults results){bleCount=0;int n=results.getCount();for(int i=0;i<n&&bleCount<MAX_BLE_DEVICES;i++){BLEAdvertisedDevice d=results.getDevice(i);bleName[bleCount]=d.haveName()?String(d.getName().c_str()):"(no name)";bleAddress[bleCount]=String(d.getAddress().toString().c_str());bleRssi[bleCount++]=d.getRSSI();}bleScanRunning=false;bleResultsReady=true;if(connectSavedDeviceAfterScan&&!savedBleAddress.isEmpty())for(uint8_t i=0;i<bleCount;i++)if(bleAddress[i].equalsIgnoreCase(savedBleAddress)){bleConnectPending=true;bleStatus="device found; connecting";break;}connectSavedDeviceAfterScan=false;}
-void startBleScan(bool connectSaved=false){if(bleScanRunning||!bleScan)return;bleScan->clearResults();bleResultsReady=false;connectSavedDeviceAfterScan=connectSaved;bleScanRunning=true;bleScan->start(3,storeBleResults,false);}
+void storeBleResults(BLEScanResults results){bleCount=0;int n=results.getCount();for(int i=0;i<n&&bleCount<MAX_BLE_DEVICES;i++){BLEAdvertisedDevice d=results.getDevice(i);bleName[bleCount]=d.haveName()?String(d.getName().c_str()):"(no name)";bleAddress[bleCount]=String(d.getAddress().toString().c_str());bleRssi[bleCount++]=d.getRSSI();}bleScanRunning=false;bleResultsReady=true;logMemorySnapshot("BLE scan after");if(connectSavedDeviceAfterScan&&!savedBleAddress.isEmpty())for(uint8_t i=0;i<bleCount;i++)if(bleAddress[i].equalsIgnoreCase(savedBleAddress)){bleConnectPending=true;bleStatus="device found; connecting";break;}connectSavedDeviceAfterScan=false;}
+void startBleScan(bool connectSaved=false){if(bleScanRunning||!bleScan||otaBusy()||wifiScanRunning||cloudClient.isTlsConnecting())return;logMemorySnapshot("BLE scan before");bleScan->clearResults();bleResultsReady=false;connectSavedDeviceAfterScan=connectSaved;bleScanRunning=true;bleScan->start(3,storeBleResults,false);}
 void beginBleConnection(){if(savedBleAddress.isEmpty())return;if(!bleClient)bleClient=BLEDevice::createClient();bleConnecting=true;bleAttemptStarted=millis();bleStatus="connecting";bool ok=bleClient->connect(BLEAddress(savedBleAddress.c_str()),0xFF,BLE_RETRY_TIMEOUT_MS);bleConnecting=false;if(ok)bleStatus="connected";else if(++bleAttempts>=MAX_RETRIES)bleStatus="connection failed";else{bleConnectPending=true;bleAttemptStarted=millis();}}
 void updateBleConnection(){if(manualBleConnectDone){manualBleConnectDone=false;bleStatus=manualBleConnectSuccess?"connected":"connection failed";return;}if(manualBleConnectRunning)return;if(bleClient&&bleClient->isConnected()){bleStatus="connected";return;}if(!bleConnectPending||bleConnecting)return;if(bleAttempts>0&&millis()-bleAttemptStarted<BLE_RETRY_TIMEOUT_MS)return;bleConnectPending=false;beginBleConnection();}
 void manualBleConnectTask(void*){String a=manualBleAddress;manualBleConnectSuccess=bleClient&&bleClient->connect(BLEAddress(a.c_str()),0xFF,BLE_RETRY_TIMEOUT_MS);manualBleConnectRunning=false;manualBleConnectDone=true;vTaskDelete(nullptr);}
@@ -172,10 +184,22 @@ void handleSettingsChange(){
   String j;j.reserve(190);j="{\"ok\":true,\"accountChanged\":";j+=accountChanged?"true":"false";j+=",\"hotspotChanged\":";j+=hotspotChanged?"true":"false";j+=",\"ipChanged\":";j+=ipChanged?"true":"false";j+=",\"newIp\":\"";j+=jsonEscape(newApIp);j+="\",\"newSsid\":\"";j+=jsonEscape(newApSsid);j+="\",\"logout\":true,\"restartAp\":";j+=(hotspotChanged||ipChanged)?"true":"false";j+='}';sendJson(200,j);
   if(hotspotChanged||ipChanged)scheduleApReconfigure(newApSsid,newApPass,newApIp);
 }
+bool validCloudHost(const String &host){if(host.isEmpty()||host.length()>253||host.indexOf("://")>=0)return false;for(size_t i=0;i<host.length();i++){char c=host[i];if(!(isalnum((unsigned char)c)||c=='.'||c=='-'))return false;}return true;}
+void handleCloudSettingsGet(){String j;j.reserve(260);j="{\"ok\":true,\"compiled\":";j+=ENABLE_CLOUD_REMOTE?"true":"false";j+=",\"enabled\":";j+=cloudConfig.enabled?"true":"false";j+=",\"deviceId\":\"";j+=jsonEscape(cloudConfig.deviceId);j+="\",\"host\":\"";j+=jsonEscape(cloudConfig.host);j+="\",\"port\":";j+=String(cloudConfig.port);j+=",\"path\":\"";j+=jsonEscape(cloudConfig.path);j+="\",\"hasDeviceSecret\":";j+=cloudConfig.deviceSecret.isEmpty()?"false":"true";j+=",\"status\":\"";j+=cloudClient.statusText();j+="\"}";sendJson(200,j);}
+void handleCloudSettingsSave(){
+  if(!server.hasArg("enabled")||!server.hasArg("deviceId")||!server.hasArg("host")||!server.hasArg("port")||!server.hasArg("path")){sendError(400,"missing cloud settings");return;}
+  CloudClientConfig next=cloudConfig;next.enabled=server.arg("enabled")=="1";next.deviceId=server.arg("deviceId");next.host=server.arg("host");next.path=server.arg("path");next.deviceId.trim();next.host.trim();next.path.trim();long port=server.arg("port").toInt();
+  if(next.deviceId.isEmpty()||next.deviceId.length()>64){sendError(400,"invalid device id");return;}
+  if(!validCloudHost(next.host)||port<1||port>65535||next.path.isEmpty()||next.path[0]!='/'||next.path.length()>128){sendError(400,"invalid cloud endpoint");return;}
+  next.port=(uint16_t)port;String newSecret=server.arg("deviceSecret");bool replaceSecret=!newSecret.isEmpty();if(replaceSecret){if(newSecret.length()<16||newSecret.length()>128){sendError(400,"invalid device secret");return;}next.deviceSecret=newSecret;}
+  if(next.enabled&&next.deviceSecret.isEmpty()){sendError(400,"device secret required");return;}
+  saveCloudSettings(next,replaceSecret);newSecret="";sendJson(200,String("{\"ok\":true,\"enabled\":")+(cloudConfig.enabled?"true":"false")+",\"status\":\""+cloudClient.statusText()+"\"}");
+}
 void handleWiFiScan(){
   if(!wifiStaEnabled){sendError(409,"wifi disabled");return;}
+  if(bleScanRunning||cloudClient.isTlsConnecting()){sendError(409,"high memory operation in progress");return;}
   int r=WiFi.scanComplete();
-  if(!wifiScanRunning){WiFi.scanDelete();WiFi.scanNetworks(true);wifiScanRunning=true;sendJson(200,"{\"scanning\":true}");return;}
+  if(!wifiScanRunning){logMemorySnapshot("WiFi scan before");WiFi.scanDelete();WiFi.scanNetworks(true);wifiScanRunning=true;sendJson(200,"{\"scanning\":true}");return;}
   if(r==WIFI_SCAN_RUNNING){sendJson(200,"{\"scanning\":true}");return;}
   if(r<0){wifiScanRunning=false;WiFi.scanDelete();sendError(500,"scan failed");return;}
   String j;j.reserve(16+max(0,r)*112);j='[';int reconnectIndex=-1;
@@ -185,7 +209,7 @@ void handleWiFiScan(){
     if(reconnectIndex<0)for(uint8_t n=0;n<savedWifiCount;n++)if(savedWifiNetworks[n].autoConnect&&WiFi.SSID(i)==savedWifiNetworks[n].ssid){reconnectIndex=n;break;}
     j+="{\"ssid\":\"";j+=jsonEscape(WiFi.SSID(i));j+="\",\"rssi\":";j+=String(WiFi.RSSI(i));j+=",\"encrypted\":";j+=WiFi.encryptionType(i)!=WIFI_AUTH_OPEN?"true":"false";j+=",\"connected\":";j+=connected?"true":"false";j+=",\"channel\":";j+=String(WiFi.channel(i));j+='}';
   }
-  j+=']';WiFi.scanDelete();wifiScanRunning=false;
+  j+=']';WiFi.scanDelete();wifiScanRunning=false;logMemorySnapshot("WiFi scan after");
   if(reconnectIndex>=0&&!stationConnected()&&!wifiConnectJob.active&&!autoConnectSavedRunning&&!autoConnectSavedCycleDone)startSavedWifiAutoConnect();
   sendJson(200,j);
 }
@@ -265,7 +289,7 @@ void handleWiFiEnabled(){
   }
   sendJson(200,String("{\"ok\":true,\"enabled\":")+(wifiStaEnabled?"true":"false")+"}");
 }
-void handleBleScan(){if(manualBleConnectRunning){sendError(409,"BLE connection in progress");return;}if(bleScanRunning){sendJson(200,"{\"scanning\":true}");return;}if(!bleResultsReady){startBleScan();sendJson(200,"{\"scanning\":true}");return;}String j;j.reserve(16+bleCount*110);j='[';for(uint8_t i=0;i<bleCount;i++){if(i)j+=',';j+="{\"name\":\"";j+=jsonEscape(bleName[i]);j+="\",\"mac\":\"";j+=jsonEscape(bleAddress[i]);j+="\",\"rssi\":";j+=String(bleRssi[i]);j+='}';}j+=']';bleResultsReady=false;sendJson(200,j);}
+void handleBleScan(){if(manualBleConnectRunning){sendError(409,"BLE connection in progress");return;}if(wifiScanRunning||cloudClient.isTlsConnecting()){sendError(409,"high memory operation in progress");return;}if(bleScanRunning){sendJson(200,"{\"scanning\":true}");return;}if(!bleResultsReady){startBleScan();if(bleScanRunning)sendJson(200,"{\"scanning\":true}");else sendError(409,"scan unavailable");return;}String j;j.reserve(16+bleCount*110);j='[';for(uint8_t i=0;i<bleCount;i++){if(i)j+=',';j+="{\"name\":\"";j+=jsonEscape(bleName[i]);j+="\",\"mac\":\"";j+=jsonEscape(bleAddress[i]);j+="\",\"rssi\":";j+=String(bleRssi[i]);j+='}';}j+=']';bleResultsReady=false;sendJson(200,j);}
 void handleBleSave(){if(!server.hasArg("mac")){sendError(400,"MAC required");return;}savedBleAddress=server.arg("mac");savedBleName=server.arg("name");saveBleSettings();bleAttempts=0;bleConnectPending=false;if(startManualBleConnection())sendJson(200,"{\"ok\":true,\"message\":\"BLE device saved; connecting\"}");else sendError(409,"BLE connection in progress");}
 
 void handleOtaPage(){server.sendHeader("Location","/");server.send(302,"text/plain","");}
@@ -275,20 +299,21 @@ void handleUpdateUpload(){
     otaUploadAuthorized=isAuthorized();otaUploadRejected=false;otaUploadRejectStatus=0;otaUploadRejectMessage="";
     if(!otaUploadAuthorized){otaUploadRejected=true;otaUploadRejectStatus=403;otaUploadRejectMessage="forbidden";return;}
     if(otaBusy()){otaUploadRejected=true;otaUploadRejectStatus=423;otaUploadRejectMessage="ota in progress";return;}
-    resetOtaState();otaTotalBytes=(size_t)server.header("Content-Length").toInt();setOtaState(OtaState::RECEIVING);otaLastChunkAt=millis();
+    if(bleScanRunning&&bleScan){bleScan->stop();bleScanRunning=false;}if(wifiScanRunning){esp_wifi_scan_stop();WiFi.scanDelete();wifiScanRunning=false;}cloudClient.stop();logMemorySnapshot("OTA before");
+    resetOtaState();otaLastMemoryPercent=255;otaTotalBytes=(size_t)server.header("Content-Length").toInt();setOtaState(OtaState::RECEIVING);otaLastChunkAt=millis();
     if(!Update.begin(UPDATE_SIZE_UNKNOWN)){String reason=Update.errorString();setOtaError("无法开始固件升级："+reason);}
   }else if(u.status==UPLOAD_FILE_WRITE){
     if(otaUploadRejected||!otaUploadAuthorized||otaState!=OtaState::RECEIVING)return;
     size_t written=Update.write(u.buf,u.currentSize);
     if(written!=u.currentSize){String reason=Update.errorString();Update.abort();setOtaError("固件写入失败："+reason);return;}
-    otaBytesReceived+=written;otaLastChunkAt=millis();
+    otaBytesReceived+=written;otaLastChunkAt=millis();if(otaTotalBytes){uint8_t p=min((size_t)100,otaBytesReceived*100/otaTotalBytes);if(otaLastMemoryPercent==255||p>=otaLastMemoryPercent+10){otaLastMemoryPercent=p;logMemorySnapshot("OTA progress");}}
   }else if(u.status==UPLOAD_FILE_END){
     if(otaUploadRejected||!otaUploadAuthorized||otaState!=OtaState::RECEIVING)return;
     setOtaState(OtaState::FINALIZING);otaTotalBytes=otaBytesReceived;
-    if(Update.end(true)){otaErrorMessage="";setOtaState(OtaState::SUCCESS);}
-    else{String reason=Update.errorString();setOtaError("固件校验失败："+reason);}
+    if(Update.end(true)){otaErrorMessage="";setOtaState(OtaState::SUCCESS);logMemorySnapshot("OTA complete");}
+    else{String reason=Update.errorString();setOtaError("固件校验失败："+reason);logMemorySnapshot("OTA failed");}
   }else if(u.status==UPLOAD_FILE_ABORTED){
-    if(otaUploadAuthorized&&!otaUploadRejected&&(otaState==OtaState::RECEIVING||otaState==OtaState::FINALIZING)){Update.abort();setOtaError("固件上传中断");}
+    if(otaUploadAuthorized&&!otaUploadRejected&&(otaState==OtaState::RECEIVING||otaState==OtaState::FINALIZING)){Update.abort();setOtaError("固件上传中断");logMemorySnapshot("OTA aborted");}
   }
 }
 void handleUpdateFinished(){
@@ -309,11 +334,11 @@ button,.btn{background:#1769d1;color:#fff;border:1px solid #1769d1;border-radius
 const contentBox=document.getElementById('contentBox'),featureBox=document.getElementById('featureBox'),statusBox=document.getElementById('status'),authBox=document.getElementById('authBox'),userMenu=document.getElementById('userMenu'),modal=document.getElementById('modal'),modalBox=document.getElementById('modalBox'),otaOverlay=document.getElementById('otaLockOverlay'),otaTitle=document.getElementById('otaLockTitle'),otaProgressText=document.getElementById('otaProgressText'),otaProgressBar=document.getElementById('otaProgressBar'),otaLockMessage=document.getElementById('otaLockMessage'),otaGlobalMessage=document.getElementById('otaGlobalMessage');
 const appState={auth:{checked:false,loggedIn:false,token:localStorage.getItem('esp32Token')||'',username:''},status:{wifi:'',networkIp:'',localIp:'',uptime:0,wifiEnabled:true,connectedSsid:'',updatedAt:0},wifi:{enabled:true,nearby:[],saved:[],connectedSsid:'',scanning:false,hasResult:false,savedLoaded:false,lastScanAt:0,savedUpdatedAt:0},storage:{data:null,updatedAt:0},ota:{state:'idle',busy:false,progress:0,message:'',locked:false},activeModule:null,moduleRequestId:0};
 appState.ble={items:[],scanning:false};
-const timers={status:null,wifiAuto:null,wifiScan:null,wifiConnect:null,bleScan:null,storage:null,otaStatus:null,message:null,redirect:null},pendingRequests=new Map();
-let loginBusy=false,originalSettings={username:'',password:'',apSsid:'',apPassword:'',apIp:''},pendingSettings=null,currentAbortController=null,wifiToggleBusy=false,wifiRefreshToken=0,currentDetailSsid='',selectedWifi=null,manualConnectSeq=0,activeManualConnect=null,otaUploadActive=false,otaCurrentXhr=null,otaAllowReload=false,pageInitialized=false,otaAwaitingRestart=false;
+const timers={status:null,wifiAuto:null,wifiScan:null,wifiConnect:null,bleScan:null,storage:null,cloudStatus:null,otaStatus:null,message:null,redirect:null},pendingRequests=new Map();
+let loginBusy=false,originalSettings={username:'',password:'',apSsid:'',apPassword:'',apIp:''},originalCloudSettings=null,pendingSettings=null,currentAbortController=null,wifiToggleBusy=false,wifiRefreshToken=0,currentDetailSsid='',selectedWifi=null,manualConnectSeq=0,activeManualConnect=null,otaUploadActive=false,otaCurrentXhr=null,otaAllowReload=false,pageInitialized=false,otaAwaitingRestart=false;
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function clearTimer(name){const timer=timers[name];if(!timer)return;clearInterval(timer);clearTimeout(timer);timers[name]=null}
-function clearModuleTimers(){['wifiAuto','wifiScan','wifiConnect','bleScan','storage'].forEach(clearTimer);wifiRefreshToken++;appState.wifi.scanning=false;appState.ble.scanning=false;cancelManualConnectRequest()}
+function clearModuleTimers(){['wifiAuto','wifiScan','wifiConnect','bleScan','storage','cloudStatus'].forEach(clearTimer);wifiRefreshToken++;appState.wifi.scanning=false;appState.ble.scanning=false;cancelManualConnectRequest()}
 function setButtonState(button,state){if(!button)return;button.classList.toggle('working',state==='working');button.classList.toggle('active',state==='active');if(state==='disabled')button.disabled=true;else if(state==='normal')button.disabled=false}
 function setBtnWorking(button,working){if(button)button.classList.toggle('working',!!working)}
 function flashBtn(button){if(!button||button.disabled)return;setButtonState(button,'active');clearTimeout(button._flashTimer);button._flashTimer=setTimeout(()=>button.classList.remove('active'),150)}
@@ -361,8 +386,14 @@ function showAccountPage(btn,id=appState.moduleRequestId){
     document.getElementById('settingsApPass2').value=d.apPassword;
     document.getElementById('settingsApIp').value=d.apIp;
     updateSettingsChangeButton();
+    loadCloudSettings(id);
   }).catch(()=>{})
 }
+function loadCloudSettings(id){requestOnce('cloudSettings',()=>apiRequest('/api/cloud/settings')).then(d=>{if(!isModuleRequestValid('account',id)||!d.ok)return;originalCloudSettings={enabled:!!d.enabled,deviceId:d.deviceId||'',host:d.host||'',port:Number(d.port)||443,path:d.path||'/ws/device',hasDeviceSecret:!!d.hasDeviceSecret};const card=document.createElement('div');card.className='card settings-card';card.id='cloudSettingsCard';card.innerHTML='<h2>云端连接</h2><div class="wifi-head"><span>云端连接</span><button id="cloudEnabledBtn" class="switch" onclick="toggleCloudSettingEnabled()"><i></i></button></div><input id="cloudDeviceId" placeholder="设备 ID"><input id="cloudHost" placeholder="WSS 主机"><input id="cloudPort" type="number" min="1" max="65535" placeholder="端口"><input id="cloudPath" placeholder="WSS 路径"><div class="password-wrap"><input id="cloudSecret" type="password" autocomplete="new-password"><button type="button" class="eye-btn" onclick="toggleSettingsPassword(\'cloudSecret\',this)">显示</button></div><p id="cloudStatus" class="muted"></p><button onclick="saveCloudSettingsFromPage(this,false)">保存云端设置</button><button onclick="saveCloudSettingsFromPage(this,true)">测试连接</button>';contentBox.appendChild(card);document.getElementById('cloudDeviceId').value=d.deviceId||'';document.getElementById('cloudHost').value=d.host||'';document.getElementById('cloudPort').value=d.port||443;document.getElementById('cloudPath').value=d.path||'/ws/device';document.getElementById('cloudSecret').placeholder=d.hasDeviceSecret?'********':'设备密钥';setCloudEnabledButton(!!d.enabled);document.getElementById('cloudStatus').textContent='状态：'+(d.status||'unknown')}).catch(()=>{})}
+function setCloudEnabledButton(enabled){const b=document.getElementById('cloudEnabledBtn');if(!b)return;b.dataset.enabled=enabled?'1':'0';b.classList.toggle('off',!enabled);b.setAttribute('aria-label',enabled?'关闭云端连接':'开启云端连接')}
+function toggleCloudSettingEnabled(){if(appState.ota.locked)return;const b=document.getElementById('cloudEnabledBtn');if(b)setCloudEnabledButton(b.dataset.enabled!=='1')}
+async function saveCloudSettingsFromPage(btn,test){if(appState.ota.locked||appState.activeModule!=='account')return;const get=id=>{const e=document.getElementById(id);return e?e.value.trim():''},enabled=document.getElementById('cloudEnabledBtn').dataset.enabled==='1',secret=document.getElementById('cloudSecret').value,body={enabled:enabled?1:0,deviceId:get('cloudDeviceId'),host:get('cloudHost'),port:get('cloudPort'),path:get('cloudPath'),deviceSecret:secret};if(!body.deviceId||!body.host||!body.path||!body.port){showSettingsError('云端设置不能为空');return}if(enabled&&!secret&&originalCloudSettings&&!originalCloudSettings.hasDeviceSecret){showSettingsError('请设置设备密钥');return}setBtnWorking(btn,true);try{const d=await apiRequest('/api/cloud/settings',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:formBody(body)});if(!isModuleRequestValid('account',appState.moduleRequestId))return;originalCloudSettings={enabled,deviceId:body.deviceId,host:body.host,port:Number(body.port),path:body.path,hasDeviceSecret:!!secret||(originalCloudSettings&&originalCloudSettings.hasDeviceSecret)};document.getElementById('cloudSecret').value='';document.getElementById('cloudSecret').placeholder=originalCloudSettings.hasDeviceSecret?'********':'设备密钥';const s=document.getElementById('cloudStatus');if(s)s.textContent='状态：'+(test?'正在连接':d.status);if(test){clearTimer('cloudStatus');timers.cloudStatus=setTimeout(()=>{timers.cloudStatus=null;if(appState.activeModule==='account')loadCloudStatus()},1500)}}catch(e){showSettingsError(e.message||'云端设置保存失败')}finally{setBtnWorking(btn,false)}}
+function loadCloudStatus(){apiRequest('/api/cloud/settings').then(d=>{const s=document.getElementById('cloudStatus');if(s)s.textContent='状态：'+(d.status||'unknown')}).catch(()=>{})}
 function toggleSettingsPassword(id,btn){const p=document.getElementById(id);if(!p)return;const show=p.type==='password';p.type=show?'text':'password';btn.textContent=show?'隐藏':'显示'}
 function readSettings(){const get=id=>{const e=document.getElementById(id);return e?e.value:''},v={username:get('settingsUser').trim(),password:get('settingsPass'),password2:get('settingsPass2'),apSsid:get('settingsApSsid').trim(),apPassword:get('settingsApPass'),apPassword2:get('settingsApPass2'),apIp:get('settingsApIp').trim()};return{v,c:{accountChanged:v.username!==originalSettings.username||v.password!==originalSettings.password,hotspotChanged:v.apSsid!==originalSettings.apSsid||v.apPassword!==originalSettings.apPassword,ipChanged:v.apIp!==originalSettings.apIp}}}
 function updateSettingsChangeButton(){const x=readSettings(),b=document.getElementById('changeSettingsBtn');if(b)b.disabled=!(x.c.accountChanged||x.c.hotspotChanged||x.c.ipChanged)}
@@ -497,6 +528,7 @@ void setup(){
   server.on("/",HTTP_GET,handleRoot);server.on("/api/status",HTTP_GET,sendStatus);server.on("/api/ota/status",HTTP_GET,handleOtaStatus);
   server.on("/api/storage",HTTP_GET,[]{runUnlessOtaBusy(sendStorage);});
   server.on("/api/auth/login",HTTP_POST,[]{runUnlessOtaBusy(handleAuthLogin);});server.on("/api/auth/status",HTTP_GET,[]{runUnlessOtaBusy(handleAuthStatus);});server.on("/api/auth/logout",HTTP_POST,[]{runAuthenticated(handleAuthLogout);});server.on("/api/settings",HTTP_GET,[]{runAuthenticated(handleSettingsGet);});server.on("/api/settings/change",HTTP_POST,[]{runAuthenticated(handleSettingsChange);});
+  server.on("/api/cloud/settings",HTTP_GET,[]{runAuthenticated(handleCloudSettingsGet);});server.on("/api/cloud/settings",HTTP_POST,[]{runAuthenticated(handleCloudSettingsSave);});
   server.on("/api/wifi/scan",HTTP_GET,[]{runAuthenticated(handleWiFiScan);});server.on("/api/wifi/save",HTTP_POST,[]{runAuthenticated(handleWiFiSave);});
   server.on("/api/wifi/connect",HTTP_POST,[]{runAuthenticated(handleWiFiConnect);});server.on("/api/wifi/connect/status",HTTP_GET,[]{runAuthenticated(handleWiFiConnectStatus);});
   server.on("/api/wifi/saved",HTTP_GET,[]{runAuthenticated(handleWiFiSaved);});server.on("/api/wifi/detail",HTTP_GET,[]{runAuthenticated(handleWiFiSaved);});
@@ -505,6 +537,6 @@ void setup(){
   server.on("/api/wifi/forget",HTTP_POST,[]{runAuthenticated(handleWiFiForget);});server.on("/api/wifi/auto",HTTP_POST,[]{runAuthenticated(handleWiFiAuto);});
   server.on("/api/wifi/enabled",HTTP_POST,[]{runAuthenticated(handleWiFiEnabled);});
   server.on("/api/ble/scan",HTTP_GET,[]{runAuthenticated(handleBleScan);});server.on("/api/ble/save",HTTP_POST,[]{runAuthenticated(handleBleSave);});
-  server.on("/ota",HTTP_GET,[]{runAuthenticated(handleOtaPage);});server.on("/update",HTTP_POST,handleUpdateFinished,handleUpdateUpload);server.begin();
+  server.on("/ota",HTTP_GET,[]{runAuthenticated(handleOtaPage);});server.on("/update",HTTP_POST,handleUpdateFinished,handleUpdateUpload);server.begin();cloudClient.begin(cloudConfig);logMemorySnapshot("startup complete");
 }
-void loop(){server.handleClient();updateWifiConnectJob();updateBleConnection();if(otaState==OtaState::RECEIVING&&millis()-otaLastChunkAt>OTA_RECEIVE_TIMEOUT_MS){Update.abort();setOtaError("固件上传超时");}updateApReconfigure();if(otaRestartPending&&(int32_t)(millis()-otaRestartAt)>=0){otaRestartPending=false;ESP.restart();}}
+void loop(){server.handleClient();updateWifiConnectJob();updateBleConnection();if(!otaBusy()&&(cloudClient.isTransportConnected()||(!bleScanRunning&&!wifiScanRunning)))cloudClient.loop();if(otaState==OtaState::RECEIVING&&millis()-otaLastChunkAt>OTA_RECEIVE_TIMEOUT_MS){Update.abort();setOtaError("固件上传超时");logMemorySnapshot("OTA timeout");}updateApReconfigure();if(otaRestartPending&&(int32_t)(millis()-otaRestartAt)>=0){otaRestartPending=false;ESP.restart();}}
