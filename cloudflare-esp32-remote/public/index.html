@@ -8,23 +8,35 @@
 </head>
 <body>
   <main class="shell">
-    <h1>ESP32 云端后台</h1>
+    <div class="topbar">
+      <h1>ESP32 云端后台</h1>
+      <div id="userMenu" class="user-menu hidden">
+        <button id="userButton"></button>
+        <div id="userDropdown" class="dropdown hidden"><button id="logoutButton">登出</button></div>
+      </div>
+    </div>
     <section id="loginCard" class="card">
       <h2>登录</h2>
-      <p id="loginError" class="error"></p>
       <input id="username" placeholder="账号" autocomplete="username">
       <input id="password" type="password" placeholder="密码" autocomplete="current-password">
+      <p id="loginError" class="error"></p>
       <button id="loginButton">登录</button>
     </section>
-    <section id="deviceCard" class="card hidden">
-      <div class="topbar">
-        <h2>设备连接</h2>
-        <button id="logoutButton">登出</button>
-      </div>
-      <p>设备：<span id="deviceId">esp32-s3-001</span></p>
-      <p>状态：<strong id="deviceState">正在读取…</strong></p>
-      <p>最后在线：<span id="lastSeen">无</span></p>
-      <p class="muted">第一阶段仅验证安全登录和实时连接中继，设备功能模块将在后续阶段启用。</p>
+    <section id="dashboard" class="hidden">
+      <section class="card">
+        <div class="device-head"><b id="deviceId">esp32-s3-001</b><span id="deviceState" class="offline">设备离线</span></div>
+        <div class="detail"><span>最后在线</span><span id="lastSeen">无</span></div>
+        <div class="detail"><span>协议版本</span><span id="protocolVersion">无</span></div>
+      </section>
+      <section id="featureBox" class="card feature-box">
+        <button data-module="status">设备状态</button>
+        <button data-module="wifi">WiFi 扫描</button>
+        <button data-module="ble">BLE 扫描</button>
+        <button data-module="storage">存储状态</button>
+        <button disabled title="第二阶段启用">设备设置</button>
+        <button disabled title="第三阶段启用">OTA 升级</button>
+      </section>
+      <section id="contentBox"></section>
     </section>
   </main>
   <script src="/app.js" defer></script>

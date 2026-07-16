@@ -48,6 +48,8 @@ bool autoConnectSavedRunning=false,autoConnectSavedCycleDone=false;uint8_t autoC
 bool bleScanRunning=false,bleResultsReady=false,connectSavedDeviceAfterScan=false,bleConnectPending=false,bleConnecting=false;
 volatile bool manualBleConnectRunning=false,manualBleConnectDone=false,manualBleConnectSuccess=false;
 String manualBleAddress; uint8_t bleAttempts=0; uint32_t bleAttemptStarted=0; String bleStatus="not configured";
+enum class RemoteScanType{NONE,WIFI,BLE};
+struct RemoteScanJob{RemoteScanType type=RemoteScanType::NONE;String requestId;uint32_t startedAt=0;}remoteScanJob;
 
 void logMemorySnapshot(const char *stage){Serial.printf("[memory] %s heap=%u minHeap=%u largest=%u psram=%u minPsram=%u\n",stage,ESP.getFreeHeap(),ESP.getMinFreeHeap(),heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),ESP.getFreePsram(),ESP.getMinFreePsram());}
 
@@ -161,8 +163,11 @@ void updateBleConnection(){if(manualBleConnectDone){manualBleConnectDone=false;b
 void manualBleConnectTask(void*){String a=manualBleAddress;manualBleConnectSuccess=bleClient&&bleClient->connect(BLEAddress(a.c_str()),0xFF,BLE_RETRY_TIMEOUT_MS);manualBleConnectRunning=false;manualBleConnectDone=true;vTaskDelete(nullptr);}
 bool startManualBleConnection(){if(manualBleConnectRunning)return false;if(!bleClient)bleClient=BLEDevice::createClient();manualBleAddress=savedBleAddress;manualBleConnectDone=false;if(xTaskCreatePinnedToCore(manualBleConnectTask,"bleConnect",4096,nullptr,1,nullptr,0)!=pdPASS){bleStatus="task create failed";return false;}manualBleConnectRunning=true;bleStatus="connecting";return true;}
 
-void sendStatus(){bool connected=stationConnected();String w=!wifiStaEnabled?"disabled":(connected?"connected":(wifiConnectJob.active?"connecting":"not connected"));String networkIp=connected?WiFi.localIP().toString():"未连接",localIp=apStarted?WiFi.softAPIP().toString():"未开启",connectedSsid=connected?WiFi.SSID():"";String json;json.reserve(190);json="{\"wifi\":\"";json+=w;json+="\",\"networkIp\":\"";json+=jsonEscape(networkIp);json+="\",\"localIp\":\"";json+=jsonEscape(localIp);json+="\",\"uptime\":";json+=String(millis()/1000);json+=",\"wifiEnabled\":";json+=wifiStaEnabled?"true":"false";json+=",\"connectedSsid\":\"";json+=jsonEscape(connectedSsid);json+="\"}";sendJson(200,json);}
-void sendStorage(){String json;json.reserve(180);json="{\"flashSize\":";json+=String(ESP.getFlashChipSize());json+=",\"sketchSize\":";json+=String(ESP.getSketchSize());json+=",\"freeSketchSpace\":";json+=String(ESP.getFreeSketchSpace());json+=",\"freeHeap\":";json+=String(ESP.getFreeHeap());json+=",\"heapSize\":";json+=String(ESP.getHeapSize());json+=",\"psramSize\":";json+=String(ESP.getPsramSize());json+=",\"freePsram\":";json+=String(ESP.getFreePsram());json+='}';sendJson(200,json);}
+String buildSystemStatusJson(bool includeCloud=false){bool connected=stationConnected();String w=!wifiStaEnabled?"disabled":(connected?"connected":(wifiConnectJob.active?"connecting":"not connected"));String networkIp=connected?WiFi.localIP().toString():"未连接",localIp=apStarted?WiFi.softAPIP().toString():"未开启",connectedSsid=connected?WiFi.SSID():"";String json;json.reserve(includeCloud?280:190);json="{\"wifi\":\"";json+=w;json+="\",\"networkIp\":\"";json+=jsonEscape(networkIp);json+="\",\"localIp\":\"";json+=jsonEscape(localIp);json+="\",\"uptime\":";json+=String(millis()/1000);json+=",\"wifiEnabled\":";json+=wifiStaEnabled?"true":"false";json+=",\"connectedSsid\":\"";json+=jsonEscape(connectedSsid);json+='"';if(includeCloud){json+=",\"rssi\":";json+=String(connected?WiFi.RSSI():0);json+=",\"firmwareVersion\":\"1.0.0\",\"cloudConnected\":";json+=cloudClient.isAuthenticated()?"true":"false";}json+='}';return json;}
+String buildStorageJson(){String json;json.reserve(230);json="{\"flashSize\":";json+=String(ESP.getFlashChipSize());json+=",\"sketchSize\":";json+=String(ESP.getSketchSize());json+=",\"freeSketchSpace\":";json+=String(ESP.getFreeSketchSpace());json+=",\"freeHeap\":";json+=String(ESP.getFreeHeap());json+=",\"minFreeHeap\":";json+=String(ESP.getMinFreeHeap());json+=",\"largestFreeBlock\":";json+=String(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));json+=",\"heapSize\":";json+=String(ESP.getHeapSize());json+=",\"psramSize\":";json+=String(ESP.getPsramSize());json+=",\"freePsram\":";json+=String(ESP.getFreePsram());json+='}';return json;}
+String buildSavedWifiListJson(){String j;j.reserve(24+savedWifiCount*100);j="{\"items\":[";for(uint8_t i=0;i<savedWifiCount;i++){if(i)j+=',';bool connected=stationConnectedTo(savedWifiNetworks[i].ssid);j+="{\"ssid\":\"";j+=jsonEscape(savedWifiNetworks[i].ssid);j+="\",\"connected\":";j+=connected?"true":"false";j+=",\"autoConnect\":";j+=savedWifiNetworks[i].autoConnect?"true":"false";j+='}';}j+="]}";return j;}
+void sendStatus(){sendJson(200,buildSystemStatusJson());}
+void sendStorage(){sendJson(200,buildStorageJson());}
 void handleAuthLogin(){
   if(!server.hasArg("username")||!server.hasArg("password")){sendError(400,"login failed");return;}
   if(server.arg("username")!=adminUser||server.arg("password")!=adminPass){sendError(401,"login failed");return;}
@@ -197,6 +202,7 @@ void handleCloudSettingsSave(){
 }
 void handleWiFiScan(){
   if(!wifiStaEnabled){sendError(409,"wifi disabled");return;}
+  if(remoteScanJob.type!=RemoteScanType::NONE){sendError(409,"remote scan in progress");return;}
   if(bleScanRunning||cloudClient.isTlsConnecting()){sendError(409,"high memory operation in progress");return;}
   int r=WiFi.scanComplete();
   if(!wifiScanRunning){logMemorySnapshot("WiFi scan before");WiFi.scanDelete();WiFi.scanNetworks(true);wifiScanRunning=true;sendJson(200,"{\"scanning\":true}");return;}
@@ -229,12 +235,7 @@ void handleWiFiConnect(){
 }
 void handleWiFiConnectStatus(){String j;j.reserve(130);j="{\"state\":\"";j+=wifiJoinState;j+='\"';if(wifiJoinState=="connecting"){j+=",\"elapsed\":";j+=String(millis()-wifiJoinStarted);}else if(wifiJoinState=="connected"){j+=",\"ssid\":\"";j+=jsonEscape(wifiJoinSsid);j+="\",\"ip\":\"";j+=WiFi.localIP().toString();j+='\"';}else if(wifiJoinState=="failed"){j+=",\"ssid\":\"";j+=jsonEscape(wifiJoinSsid);j+="\",\"error\":\"";j+=jsonEscape(wifiJoinError);j+='\"';}j+='}';sendJson(200,j);}
 void handleWiFiSavedList(){
-  String j;j.reserve(24+savedWifiCount*100);j="{\"items\":[";
-  for(uint8_t i=0;i<savedWifiCount;i++){
-    if(i)j+=',';bool connected=stationConnectedTo(savedWifiNetworks[i].ssid);
-    j+="{\"ssid\":\"";j+=jsonEscape(savedWifiNetworks[i].ssid);j+="\",\"connected\":";j+=connected?"true":"false";j+=",\"autoConnect\":";j+=savedWifiNetworks[i].autoConnect?"true":"false";j+='}';
-  }
-  j+="]}";sendJson(200,j);
+  sendJson(200,buildSavedWifiListJson());
 }
 void handleWiFiConnectSaved(){
   if(!wifiStaEnabled){sendError(409,"wifi disabled");return;}
@@ -289,8 +290,36 @@ void handleWiFiEnabled(){
   }
   sendJson(200,String("{\"ok\":true,\"enabled\":")+(wifiStaEnabled?"true":"false")+"}");
 }
-void handleBleScan(){if(manualBleConnectRunning){sendError(409,"BLE connection in progress");return;}if(wifiScanRunning||cloudClient.isTlsConnecting()){sendError(409,"high memory operation in progress");return;}if(bleScanRunning){sendJson(200,"{\"scanning\":true}");return;}if(!bleResultsReady){startBleScan();if(bleScanRunning)sendJson(200,"{\"scanning\":true}");else sendError(409,"scan unavailable");return;}String j;j.reserve(16+bleCount*110);j='[';for(uint8_t i=0;i<bleCount;i++){if(i)j+=',';j+="{\"name\":\"";j+=jsonEscape(bleName[i]);j+="\",\"mac\":\"";j+=jsonEscape(bleAddress[i]);j+="\",\"rssi\":";j+=String(bleRssi[i]);j+='}';}j+=']';bleResultsReady=false;sendJson(200,j);}
+void handleBleScan(){if(manualBleConnectRunning){sendError(409,"BLE connection in progress");return;}if(remoteScanJob.type!=RemoteScanType::NONE){sendError(409,"remote scan in progress");return;}if(wifiScanRunning||cloudClient.isTlsConnecting()){sendError(409,"high memory operation in progress");return;}if(bleScanRunning){sendJson(200,"{\"scanning\":true}");return;}if(!bleResultsReady){startBleScan();if(bleScanRunning)sendJson(200,"{\"scanning\":true}");else sendError(409,"scan unavailable");return;}String j;j.reserve(16+bleCount*110);j='[';for(uint8_t i=0;i<bleCount;i++){if(i)j+=',';j+="{\"name\":\"";j+=jsonEscape(bleName[i]);j+="\",\"mac\":\"";j+=jsonEscape(bleAddress[i]);j+="\",\"rssi\":";j+=String(bleRssi[i]);j+='}';}j+=']';bleResultsReady=false;sendJson(200,j);}
 void handleBleSave(){if(!server.hasArg("mac")){sendError(400,"MAC required");return;}savedBleAddress=server.arg("mac");savedBleName=server.arg("name");saveBleSettings();bleAttempts=0;bleConnectPending=false;if(startManualBleConnection())sendJson(200,"{\"ok\":true,\"message\":\"BLE device saved; connecting\"}");else sendError(409,"BLE connection in progress");}
+
+void clearRemoteScanJob(){remoteScanJob.type=RemoteScanType::NONE;remoteScanJob.requestId="";remoteScanJob.startedAt=0;}
+void sendRemoteWifiChunks(const char *requestId,int count){const uint8_t batchSize=5;uint16_t chunk=0;if(count==0){cloudClient.sendChunk(requestId,0,true,"[]");return;}for(int start=0;start<count;start+=batchSize){String items;items.reserve(32+batchSize*112);items='[';int end=min(count,start+batchSize);for(int i=start;i<end;i++){if(i>start)items+=',';items+="{\"ssid\":\"";items+=jsonEscape(WiFi.SSID(i));items+="\",\"rssi\":";items+=String(WiFi.RSSI(i));items+=",\"encrypted\":";items+=WiFi.encryptionType(i)!=WIFI_AUTH_OPEN?"true":"false";items+=",\"channel\":";items+=String(WiFi.channel(i));items+='}';}items+=']';cloudClient.sendChunk(requestId,chunk++,end>=count,items);items="";}}
+void sendRemoteBleChunks(const char *requestId){const uint8_t batchSize=5;uint16_t chunk=0;if(bleCount==0){cloudClient.sendChunk(requestId,0,true,"[]");return;}for(uint8_t start=0;start<bleCount;start+=batchSize){String items;items.reserve(32+batchSize*110);items='[';uint8_t end=min((uint8_t)bleCount,(uint8_t)(start+batchSize));for(uint8_t i=start;i<end;i++){if(i>start)items+=',';items+="{\"name\":\"";items+=jsonEscape(bleName[i]);items+="\",\"mac\":\"";items+=jsonEscape(bleAddress[i]);items+="\",\"rssi\":";items+=String(bleRssi[i]);items+='}';}items+=']';cloudClient.sendChunk(requestId,chunk++,end>=bleCount,items);items="";}}
+void handleCloudRequest(const char *requestId,const char *action,const char *,size_t){
+  if(!requestId||!action)return;
+  if(otaBusy()){cloudClient.sendResponse(requestId,false,"OTA is in progress","OTA_BUSY");return;}
+  if(strcmp(action,"system.status")==0){cloudClient.sendResponse(requestId,true,buildSystemStatusJson(true));return;}
+  if(strcmp(action,"storage.get")==0){cloudClient.sendResponse(requestId,true,buildStorageJson());return;}
+  if(strcmp(action,"wifi.saved.list")==0){cloudClient.sendResponse(requestId,true,buildSavedWifiListJson());return;}
+  if(strcmp(action,"wifi.scan")==0){
+    if(!wifiStaEnabled){cloudClient.sendResponse(requestId,false,"WiFi is disabled","INVALID_ARGUMENT");return;}
+    if(remoteScanJob.type!=RemoteScanType::NONE||wifiScanRunning||bleScanRunning){cloudClient.sendResponse(requestId,false,"WiFi scan is busy","WIFI_SCAN_BUSY");return;}
+    remoteScanJob.type=RemoteScanType::WIFI;remoteScanJob.requestId=requestId;remoteScanJob.startedAt=millis();logMemorySnapshot("WiFi scan before");WiFi.scanDelete();WiFi.scanNetworks(true);wifiScanRunning=true;return;
+  }
+  if(strcmp(action,"ble.scan")==0){
+    if(remoteScanJob.type!=RemoteScanType::NONE||wifiScanRunning||bleScanRunning||manualBleConnectRunning){cloudClient.sendResponse(requestId,false,"BLE scan is busy","BLE_SCAN_BUSY");return;}
+    remoteScanJob.type=RemoteScanType::BLE;remoteScanJob.requestId=requestId;remoteScanJob.startedAt=millis();startBleScan();if(!bleScanRunning){clearRemoteScanJob();cloudClient.sendResponse(requestId,false,"BLE scan unavailable","DEVICE_BUSY");}return;
+  }
+  cloudClient.sendResponse(requestId,false,"Action is not supported","ACTION_NOT_SUPPORTED");
+}
+void updateCloudRemoteActions(){
+  if(remoteScanJob.type==RemoteScanType::NONE)return;
+  if(!cloudClient.isAuthenticated()){if(remoteScanJob.type==RemoteScanType::WIFI&&wifiScanRunning){esp_wifi_scan_stop();WiFi.scanDelete();wifiScanRunning=false;}if(remoteScanJob.type==RemoteScanType::BLE&&bleScanRunning&&bleScan){bleScan->stop();bleScanRunning=false;}clearRemoteScanJob();return;}
+  if(millis()-remoteScanJob.startedAt>35000){if(remoteScanJob.type==RemoteScanType::WIFI){esp_wifi_scan_stop();WiFi.scanDelete();wifiScanRunning=false;}else if(bleScanRunning&&bleScan){bleScan->stop();bleScanRunning=false;}cloudClient.sendResponse(remoteScanJob.requestId.c_str(),false,"Scan timed out","REQUEST_TIMEOUT");clearRemoteScanJob();return;}
+  if(remoteScanJob.type==RemoteScanType::WIFI){int result=WiFi.scanComplete();if(result==WIFI_SCAN_RUNNING)return;if(result<0){wifiScanRunning=false;WiFi.scanDelete();cloudClient.sendResponse(remoteScanJob.requestId.c_str(),false,"WiFi scan failed","WIFI_SCAN_BUSY");clearRemoteScanJob();return;}sendRemoteWifiChunks(remoteScanJob.requestId.c_str(),result);String summary=String("{\"chunked\":true,\"total\":")+result+'}';WiFi.scanDelete();wifiScanRunning=false;logMemorySnapshot("WiFi scan after");cloudClient.sendResponse(remoteScanJob.requestId.c_str(),true,summary);clearRemoteScanJob();return;}
+  if(remoteScanJob.type==RemoteScanType::BLE&&!bleScanRunning&&bleResultsReady){sendRemoteBleChunks(remoteScanJob.requestId.c_str());String summary=String("{\"chunked\":true,\"total\":")+bleCount+'}';bleResultsReady=false;cloudClient.sendResponse(remoteScanJob.requestId.c_str(),true,summary);clearRemoteScanJob();}
+}
 
 void handleOtaPage(){server.sendHeader("Location","/");server.send(302,"text/plain","");}
 void handleUpdateUpload(){
@@ -537,6 +566,6 @@ void setup(){
   server.on("/api/wifi/forget",HTTP_POST,[]{runAuthenticated(handleWiFiForget);});server.on("/api/wifi/auto",HTTP_POST,[]{runAuthenticated(handleWiFiAuto);});
   server.on("/api/wifi/enabled",HTTP_POST,[]{runAuthenticated(handleWiFiEnabled);});
   server.on("/api/ble/scan",HTTP_GET,[]{runAuthenticated(handleBleScan);});server.on("/api/ble/save",HTTP_POST,[]{runAuthenticated(handleBleSave);});
-  server.on("/ota",HTTP_GET,[]{runAuthenticated(handleOtaPage);});server.on("/update",HTTP_POST,handleUpdateFinished,handleUpdateUpload);server.begin();cloudClient.begin(cloudConfig);logMemorySnapshot("startup complete");
+  server.on("/ota",HTTP_GET,[]{runAuthenticated(handleOtaPage);});server.on("/update",HTTP_POST,handleUpdateFinished,handleUpdateUpload);server.begin();cloudClient.begin(cloudConfig,handleCloudRequest);logMemorySnapshot("startup complete");
 }
-void loop(){server.handleClient();updateWifiConnectJob();updateBleConnection();if(!otaBusy()&&(cloudClient.isTransportConnected()||(!bleScanRunning&&!wifiScanRunning)))cloudClient.loop();if(otaState==OtaState::RECEIVING&&millis()-otaLastChunkAt>OTA_RECEIVE_TIMEOUT_MS){Update.abort();setOtaError("固件上传超时");logMemorySnapshot("OTA timeout");}updateApReconfigure();if(otaRestartPending&&(int32_t)(millis()-otaRestartAt)>=0){otaRestartPending=false;ESP.restart();}}
+void loop(){server.handleClient();updateWifiConnectJob();updateBleConnection();if(!otaBusy()&&(cloudClient.isTransportConnected()||(!bleScanRunning&&!wifiScanRunning)))cloudClient.loop();updateCloudRemoteActions();if(otaState==OtaState::RECEIVING&&millis()-otaLastChunkAt>OTA_RECEIVE_TIMEOUT_MS){Update.abort();setOtaError("固件上传超时");logMemorySnapshot("OTA timeout");}updateApReconfigure();if(otaRestartPending&&(int32_t)(millis()-otaRestartAt)>=0){otaRestartPending=false;ESP.restart();}}

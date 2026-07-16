@@ -63,6 +63,13 @@ describe("DeviceSession WebSocket relay", () => {
     }));
     expect((await forwarded).requestId).toBe("req-forward-1");
 
+    const chunk = nextMessage(browser);
+    device.send(JSON.stringify({
+      type: "event", requestId: "req-forward-1", deviceId: testEnv.DEVICE_ID,
+      event: "response.chunk", data: { chunkIndex: 0, final: true, items: [{ ssid: "test" }] }
+    }));
+    expect((await chunk).event).toBe("response.chunk");
+
     const reply = nextMessage(browser);
     device.send(JSON.stringify({
       type: "response", requestId: "req-forward-1", deviceId: testEnv.DEVICE_ID,

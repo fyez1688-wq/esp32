@@ -29,6 +29,10 @@ function isWebSocketUpgrade(request: Request): boolean {
   return request.method === "GET" && request.headers.get("Upgrade")?.toLowerCase() === "websocket";
 }
 
+function isExpectedHost(actual: string, expected: string): boolean {
+  return actual === expected || actual === "localhost" || actual === "127.0.0.1";
+}
+
 function deviceStub(env: Env, deviceId: string): DurableObjectStub {
   return env.DEVICE_SESSIONS.get(env.DEVICE_SESSIONS.idFromName(deviceId));
 }
@@ -71,7 +75,11 @@ async function handleBrowserWebSocket(request: Request, env: Env): Promise<Respo
 const worker: ExportedHandler<Env> = {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === "/ws/device") return handleDeviceWebSocket(request, env);
+    if (url.pathname === "/ws/device") {
+      if (!isExpectedHost(url.hostname, env.DEVICE_HOST)) return json({ error: "NOT_FOUND" }, 404);
+      return handleDeviceWebSocket(request, env);
+    }
+    if (!isExpectedHost(url.hostname, env.BROWSER_HOST)) return json({ error: "NOT_FOUND" }, 404);
     if (url.pathname === "/ws/browser") return handleBrowserWebSocket(request, env);
     if (url.pathname === "/api/auth/login") return handleLogin(request, env);
     if (url.pathname === "/api/auth/status") {

@@ -39,6 +39,8 @@ class CloudClient {
   bool sendJson(const char *json, size_t length);
   bool sendResponse(const char *requestId, bool ok, const String &dataOrError,
                     const char *errorCode = nullptr);
+  bool sendChunk(const char *requestId, uint16_t chunkIndex, bool finalChunk,
+                 const String &itemsJson);
 
  private:
   WebSocketsClient *socket_ = nullptr;
@@ -81,5 +83,6 @@ class CloudClient {
   const char *statusText() const { return "disabled at compile time"; }
   bool sendJson(const char *, size_t) { return false; }
   bool sendResponse(const char *, bool, const String &, const char * = nullptr) { return false; }
+  bool sendChunk(const char *, uint16_t, bool, const String &) { return false; }
 };
 #endif

@@ -184,6 +184,11 @@ export class DeviceSession extends DurableObject<Env> {
       return;
     }
     if (message.type === "event" && typeof message.event === "string") {
+      if (message.event === "response.chunk" && typeof message.requestId === "string") {
+        const pending = await this.ctx.storage.get<PendingRequest>(PENDING_PREFIX + message.requestId);
+        if (pending) this.sendToConnection(pending.browserConnectionId, message);
+        return;
+      }
       this.broadcast(message);
       return;
     }

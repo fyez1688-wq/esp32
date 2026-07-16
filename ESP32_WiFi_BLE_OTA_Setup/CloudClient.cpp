@@ -282,6 +282,28 @@ bool CloudClient::sendResponse(const char *requestId, bool ok, const String &dat
   return sent;
 }
 
+bool CloudClient::sendChunk(const char *requestId, uint16_t chunkIndex, bool finalChunk,
+                            const String &itemsJson) {
+  if (!requestId || !authenticated_) return false;
+  String message;
+  message.reserve(min<size_t>(CloudProtocol::MAX_MESSAGE_BYTES, itemsJson.length() + 180));
+  message = "{\"type\":\"event\",\"deviceId\":\"";
+  message += config_.deviceId;
+  message += "\",\"event\":\"response.chunk\",\"requestId\":\"";
+  message += requestId;
+  message += "\",\"data\":{\"chunkIndex\":";
+  message += String(chunkIndex);
+  message += ",\"final\":";
+  message += finalChunk ? "true" : "false";
+  message += ",\"items\":";
+  message += itemsJson;
+  message += "}}";
+  if (message.length() > CloudProtocol::MAX_MESSAGE_BYTES) return false;
+  bool sent = sendJson(message.c_str(), message.length());
+  message = "";
+  return sent;
+}
+
 const char *CloudClient::statusText() const {
   if (!config_.enabled) return "disabled";
   if (!configReady()) return "not configured";
