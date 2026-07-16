@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ESP32 云端后台</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="shell">
+    <h1>ESP32 云端后台</h1>
+    <section id="loginCard" class="card">
+      <h2>登录</h2>
+      <p id="loginError" class="error"></p>
+      <input id="username" placeholder="账号" autocomplete="username">
+      <input id="password" type="password" placeholder="密码" autocomplete="current-password">
+      <button id="loginButton">登录</button>
+    </section>
+    <section id="deviceCard" class="card hidden">
+      <div class="topbar">
+        <h2>设备连接</h2>
+        <button id="logoutButton">登出</button>
+      </div>
+      <p>设备：<span id="deviceId">esp32-s3-001</span></p>
+      <p>状态：<strong id="deviceState">正在读取…</strong></p>
+      <p>最后在线：<span id="lastSeen">无</span></p>
+      <p class="muted">第一阶段仅验证安全登录和实时连接中继，设备功能模块将在后续阶段启用。</p>
+    </section>
+  </main>
+  <script src="/app.js" defer></script>
+</body>
+</html>

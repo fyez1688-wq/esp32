@@ -1,0 +1,5 @@
+# Copy to .dev.vars for local development. Never commit real values.
+DEVICE_SECRET=replace-with-generated-device-secret
+ADMIN_PASSWORD_RECORD=pbkdf2-sha256$210000$replace-salt$replace-hash
+SESSION_SECRET=replace-with-generated-session-secret
+DOWNLOAD_SIGNING_SECRET=replace-with-generated-download-secret

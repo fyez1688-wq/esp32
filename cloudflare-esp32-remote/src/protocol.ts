@@ -1,0 +1,87 @@
+import type { ErrorCode } from "./types";
+
+export const PROTOCOL_VERSION = 1;
+export const MAX_MESSAGE_BYTES = 32 * 1024;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+export const SCAN_REQUEST_TIMEOUT_MS = 30_000;
+export const MAX_PENDING_REQUESTS = 64;
+
+export const READ_ONLY_ACTIONS = new Set([
+  "system.status",
+  "storage.get",
+  "wifi.saved.list",
+  "wifi.scan",
+  "ble.scan"
+]);
+
+export interface DeviceAuthMessage {
+  type: "device.auth";
+  deviceId: string;
+  timestamp: number;
+  nonce: string;
+  protocolVersion: number;
+  signature: string;
+}
+
+export interface RequestMessage {
+  type: "request";
+  requestId: string;
+  deviceId: string;
+  action: string;
+  timestamp: number;
+  protocolVersion: number;
+  payload: Record<string, unknown>;
+}
+
+export interface ResponseMessage {
+  type: "response";
+  requestId: string;
+  deviceId: string;
+  ok: boolean;
+  data?: unknown;
+  error?: { code: ErrorCode; message: string };
+}
+
+export function utf8Size(value: string): number {
+  return new TextEncoder().encode(value).byteLength;
+}
+
+export function parseJsonMessage(value: string): Record<string, unknown> | null {
+  if (utf8Size(value) > MAX_MESSAGE_BYTES) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isDeviceAuthMessage(value: Record<string, unknown>): value is Record<string, unknown> & DeviceAuthMessage {
+  return value.type === "device.auth" &&
+    typeof value.deviceId === "string" && value.deviceId.length > 0 && value.deviceId.length <= 64 &&
+    typeof value.timestamp === "number" && Number.isInteger(value.timestamp) &&
+    typeof value.nonce === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(value.nonce) &&
+    typeof value.protocolVersion === "number" && Number.isInteger(value.protocolVersion) &&
+    typeof value.signature === "string" && /^[a-fA-F0-9]{64}$/.test(value.signature);
+}
+
+export function isRequestMessage(value: Record<string, unknown>): value is Record<string, unknown> & RequestMessage {
+  return value.type === "request" &&
+    typeof value.requestId === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(value.requestId) &&
+    typeof value.deviceId === "string" && value.deviceId.length > 0 &&
+    typeof value.action === "string" && value.action.length <= 64 &&
+    typeof value.timestamp === "number" && Number.isInteger(value.timestamp) &&
+    value.protocolVersion === PROTOCOL_VERSION &&
+    value.payload !== null && typeof value.payload === "object" && !Array.isArray(value.payload);
+}
+
+export function errorResponse(
+  requestId: string,
+  deviceId: string,
+  code: ErrorCode,
+  message: string
+): ResponseMessage {
+  return { type: "response", requestId, deviceId, ok: false, error: { code, message } };
+}

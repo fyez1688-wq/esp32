@@ -1,0 +1,11 @@
+const state={socket:null,deviceId:'esp32-s3-001'};
+const byId=id=>document.getElementById(id);
+function working(button,value){button.disabled=value;button.classList.toggle('working',value)}
+function showLoggedIn(loggedIn){byId('loginCard').classList.toggle('hidden',loggedIn);byId('deviceCard').classList.toggle('hidden',!loggedIn)}
+function renderDevice(data){byId('deviceState').textContent=data.online?'在线':'离线';byId('lastSeen').textContent=data.lastSeen?new Date(data.lastSeen).toLocaleString():'无'}
+async function jsonRequest(url,options={}){const response=await fetch(url,{...options,headers:{'Content-Type':'application/json',...(options.headers||{})}});const data=await response.json();if(!response.ok)throw new Error(data.error||'请求失败');return data}
+async function connectBrowser(){if(state.socket)state.socket.close();const scheme=location.protocol==='https:'?'wss':'ws';const socket=new WebSocket(`${scheme}://${location.host}/ws/browser?deviceId=${encodeURIComponent(state.deviceId)}`);state.socket=socket;socket.onmessage=event=>{const message=JSON.parse(event.data);if(message.event==='device.state')renderDevice(message.data);if(message.event==='device.online')renderDevice({online:true,lastSeen:Date.now()});if(message.event==='device.offline')renderDevice({online:false,lastSeen:message.data.lastSeen})};socket.onclose=()=>{if(state.socket===socket)setTimeout(connectBrowser,2000)}}
+async function initialize(){const auth=await jsonRequest('/api/auth/status');showLoggedIn(auth.loggedIn);if(auth.loggedIn){renderDevice(await jsonRequest(`/api/device/state?deviceId=${encodeURIComponent(state.deviceId)}`));connectBrowser()}}
+byId('loginButton').onclick=async()=>{const button=byId('loginButton');working(button,true);byId('loginError').textContent='';try{await jsonRequest('/api/auth/login',{method:'POST',body:JSON.stringify({username:byId('username').value,password:byId('password').value})});showLoggedIn(true);renderDevice(await jsonRequest(`/api/device/state?deviceId=${encodeURIComponent(state.deviceId)}`));connectBrowser()}catch{byId('loginError').textContent='登录失败'}finally{working(button,false)}};
+byId('logoutButton').onclick=async()=>{await jsonRequest('/api/auth/logout',{method:'POST'});if(state.socket)state.socket.close();state.socket=null;showLoggedIn(false)};
+initialize().catch(()=>showLoggedIn(false));

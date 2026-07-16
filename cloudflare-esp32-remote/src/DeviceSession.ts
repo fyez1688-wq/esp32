@@ -1,0 +1,376 @@
+import { DurableObject } from "cloudflare:workers";
+import {
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  MAX_MESSAGE_BYTES,
+  MAX_PENDING_REQUESTS,
+  PROTOCOL_VERSION,
+  READ_ONLY_ACTIONS,
+  SCAN_REQUEST_TIMEOUT_MS,
+  errorResponse,
+  isDeviceAuthMessage,
+  isRequestMessage,
+  parseJsonMessage,
+  utf8Size
+} from "./protocol";
+import { verifyDeviceSignature } from "./auth";
+import type {
+  DeviceStatusRecord,
+  Env,
+  PendingRequest,
+  SocketAttachment
+} from "./types";
+
+const STATUS_KEY = "device:status";
+const NONCE_KEY = "device:nonces";
+const PENDING_PREFIX = "pending:";
+const DEVICE_AUTH_SKEW_SECONDS = 60;
+const NONCE_TTL_MS = 2 * 60_000;
+const MAX_NONCES = 256;
+const RATE_WINDOW_MS = 10_000;
+const RATE_LIMIT = 20;
+
+interface NonceEntry { value: string; expiresAt: number }
+
+export class DeviceSession extends DurableObject<Env> {
+  private readonly sessions = new Map<WebSocket, SocketAttachment>();
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    for (const socket of this.ctx.getWebSockets()) {
+      const attachment = socket.deserializeAttachment() as SocketAttachment | null;
+      if (attachment) this.sessions.set(socket, attachment);
+    }
+    this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/state") return this.stateResponse();
+    if (url.pathname !== "/connect" || request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      return new Response("Expected WebSocket upgrade", { status: 426 });
+    }
+    const roleHeader = request.headers.get("X-Connection-Role");
+    const deviceId = request.headers.get("X-Device-Id") || "";
+    if (!deviceId || (roleHeader !== "device" && roleHeader !== "browser")) {
+      return new Response("Invalid connection metadata", { status: 400 });
+    }
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    const attachment: SocketAttachment = {
+      role: roleHeader === "device" ? "pending-device" : "browser",
+      connectionId: crypto.randomUUID(),
+      deviceId,
+      protocolVersion: PROTOCOL_VERSION,
+      rateWindowStartedAt: Date.now(),
+      rateCount: 0
+    };
+    this.ctx.acceptWebSocket(server);
+    this.updateAttachment(server, attachment);
+    if (attachment.role === "browser") this.sendStateToBrowser(server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const attachment = this.getAttachment(socket);
+    if (!attachment) return this.close(socket, 4000, "Missing connection state");
+    const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+    if (utf8Size(text) > MAX_MESSAGE_BYTES) return this.close(socket, 1009, "Message too large");
+    const parsed = parseJsonMessage(text);
+    if (!parsed) return this.sendProtocolError(socket, "INVALID_ARGUMENT", "消息格式错误");
+    if (attachment.role === "pending-device") {
+      await this.authenticateDevice(socket, attachment, parsed);
+      return;
+    }
+    if (attachment.role === "device") {
+      await this.handleDeviceMessage(socket, attachment, parsed);
+      return;
+    }
+    await this.handleBrowserMessage(socket, attachment, parsed);
+  }
+
+  async webSocketClose(socket: WebSocket, code: number, reason: string, wasClean: boolean): Promise<void> {
+    void code; void reason; void wasClean;
+    const attachment = this.getAttachment(socket);
+    this.sessions.delete(socket);
+    if (!attachment) return;
+    if (attachment.role === "device") {
+      await this.recordOffline();
+      await this.failAllPending("DEVICE_OFFLINE", "设备离线");
+      this.broadcast({ type: "event", deviceId: attachment.deviceId, event: "device.offline", data: { lastSeen: Date.now() } });
+    } else if (attachment.role === "browser") {
+      await this.removeBrowserPending(attachment.connectionId);
+    }
+  }
+
+  webSocketError(socket: WebSocket): void {
+    const attachment = this.getAttachment(socket);
+    if (attachment?.role === "device") {
+      this.ctx.waitUntil(this.recordOffline());
+      this.ctx.waitUntil(this.failAllPending("DEVICE_OFFLINE", "设备离线"));
+    }
+    this.sessions.delete(socket);
+  }
+
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    const pending = await this.ctx.storage.list<PendingRequest>({ prefix: PENDING_PREFIX });
+    let nextAlarm = Number.POSITIVE_INFINITY;
+    for (const [key, item] of pending) {
+      if (item.expiresAt <= now) {
+        this.sendToConnection(item.browserConnectionId, errorResponse(item.requestId, this.deviceId(), "REQUEST_TIMEOUT", "设备请求超时"));
+        await this.ctx.storage.delete(key);
+      } else {
+        nextAlarm = Math.min(nextAlarm, item.expiresAt);
+      }
+    }
+    if (Number.isFinite(nextAlarm)) await this.ctx.storage.setAlarm(nextAlarm);
+  }
+
+  private async authenticateDevice(
+    socket: WebSocket,
+    attachment: SocketAttachment,
+    message: Record<string, unknown>
+  ): Promise<void> {
+    if (!isDeviceAuthMessage(message) || message.deviceId !== attachment.deviceId || message.deviceId !== this.env.DEVICE_ID) {
+      return this.close(socket, 4003, "Device authentication failed");
+    }
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    if (Math.abs(nowSeconds - message.timestamp) > DEVICE_AUTH_SKEW_SECONDS || message.protocolVersion !== Number(this.env.PROTOCOL_VERSION)) {
+      return this.close(socket, 4003, "Device authentication failed");
+    }
+    if (!await verifyDeviceSignature(this.env.DEVICE_SECRET, message) || !await this.consumeNonce(message.nonce)) {
+      return this.close(socket, 4003, "Device authentication failed");
+    }
+    for (const [existing, existingAttachment] of this.sessions) {
+      if (existing !== socket && existingAttachment.role === "device") this.close(existing, 4001, "Replaced by a new device connection");
+    }
+    const authenticated: SocketAttachment = {
+      ...attachment,
+      role: "device",
+      authenticatedAt: Date.now(),
+      protocolVersion: message.protocolVersion
+    };
+    this.updateAttachment(socket, authenticated);
+    const status: DeviceStatusRecord = {
+      lastSeen: Date.now(),
+      protocolVersion: message.protocolVersion,
+      info: {}
+    };
+    await this.ctx.storage.put(STATUS_KEY, status);
+    this.send(socket, { type: "device.auth.result", ok: true, protocolVersion: PROTOCOL_VERSION });
+    this.broadcast({ type: "event", deviceId: message.deviceId, event: "device.online", data: { protocolVersion: message.protocolVersion } });
+  }
+
+  private async handleDeviceMessage(
+    socket: WebSocket,
+    attachment: SocketAttachment,
+    message: Record<string, unknown>
+  ): Promise<void> {
+    if (message.deviceId !== attachment.deviceId) return this.close(socket, 4003, "Device identity changed");
+    if (message.type === "device.heartbeat") {
+      const info = this.safeDeviceInfo(message);
+      const status: DeviceStatusRecord = { lastSeen: Date.now(), protocolVersion: attachment.protocolVersion, info };
+      await this.ctx.storage.put(STATUS_KEY, status);
+      this.broadcast({ type: "event", deviceId: attachment.deviceId, event: "device.status", data: info });
+      return;
+    }
+    if (message.type === "response" && typeof message.requestId === "string") {
+      const key = PENDING_PREFIX + message.requestId;
+      const pending = await this.ctx.storage.get<PendingRequest>(key);
+      if (!pending) return;
+      this.sendToConnection(pending.browserConnectionId, message);
+      await this.ctx.storage.delete(key);
+      await this.scheduleNextAlarm();
+      return;
+    }
+    if (message.type === "event" && typeof message.event === "string") {
+      this.broadcast(message);
+      return;
+    }
+    this.sendProtocolError(socket, "INVALID_ARGUMENT", "设备消息类型错误");
+  }
+
+  private async handleBrowserMessage(
+    socket: WebSocket,
+    attachment: SocketAttachment,
+    message: Record<string, unknown>
+  ): Promise<void> {
+    if (!this.consumeRateLimit(socket, attachment)) {
+      return this.sendProtocolError(socket, "DEVICE_BUSY", "请求过于频繁");
+    }
+    if (!isRequestMessage(message) || message.deviceId !== attachment.deviceId) {
+      return this.sendProtocolError(socket, "INVALID_ARGUMENT", "请求格式错误");
+    }
+    if (!READ_ONLY_ACTIONS.has(message.action)) {
+      return this.send(socket, errorResponse(message.requestId, attachment.deviceId, "ACTION_NOT_SUPPORTED", "当前阶段不支持此操作"));
+    }
+    const device = this.deviceSocket();
+    if (!device) return this.send(socket, errorResponse(message.requestId, attachment.deviceId, "DEVICE_OFFLINE", "设备离线"));
+    const pendingItems = await this.ctx.storage.list<PendingRequest>({ prefix: PENDING_PREFIX, limit: MAX_PENDING_REQUESTS + 1 });
+    if (pendingItems.size >= MAX_PENDING_REQUESTS) {
+      return this.send(socket, errorResponse(message.requestId, attachment.deviceId, "DEVICE_BUSY", "等待中的请求过多"));
+    }
+    const key = PENDING_PREFIX + message.requestId;
+    if (await this.ctx.storage.get(key)) {
+      return this.send(socket, errorResponse(message.requestId, attachment.deviceId, "INVALID_ARGUMENT", "requestId 已存在"));
+    }
+    const timeout = message.action.endsWith(".scan") ? SCAN_REQUEST_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS;
+    const pending: PendingRequest = {
+      requestId: message.requestId,
+      browserConnectionId: attachment.connectionId,
+      action: message.action,
+      expiresAt: Date.now() + timeout
+    };
+    await this.ctx.storage.put(key, pending);
+    await this.scheduleNextAlarm();
+    this.send(device, message);
+  }
+
+  private async stateResponse(): Promise<Response> {
+    const status = await this.ctx.storage.get<DeviceStatusRecord>(STATUS_KEY);
+    return Response.json({
+      deviceId: this.deviceId(),
+      online: Boolean(this.deviceSocket()),
+      lastSeen: status?.lastSeen ?? null,
+      protocolVersion: this.deviceSocketAttachment()?.protocolVersion ?? status?.protocolVersion ?? null,
+      info: status?.info ?? {}
+    });
+  }
+
+  private async sendStateToBrowser(socket: WebSocket): Promise<void> {
+    const status = await this.ctx.storage.get<DeviceStatusRecord>(STATUS_KEY);
+    this.send(socket, {
+      type: "event",
+      deviceId: this.deviceId(),
+      event: "device.state",
+      data: {
+        online: Boolean(this.deviceSocket()),
+        lastSeen: status?.lastSeen ?? null,
+        protocolVersion: this.deviceSocketAttachment()?.protocolVersion ?? status?.protocolVersion ?? null
+      }
+    });
+  }
+
+  private async consumeNonce(nonce: string): Promise<boolean> {
+    const now = Date.now();
+    const entries = (await this.ctx.storage.get<NonceEntry[]>(NONCE_KEY) ?? []).filter(item => item.expiresAt > now);
+    if (entries.some(item => item.value === nonce)) return false;
+    entries.push({ value: nonce, expiresAt: now + NONCE_TTL_MS });
+    await this.ctx.storage.put(NONCE_KEY, entries.slice(-MAX_NONCES));
+    return true;
+  }
+
+  private safeDeviceInfo(message: Record<string, unknown>): Record<string, unknown> {
+    const info: Record<string, unknown> = {};
+    for (const key of ["uptime", "freeHeap", "wifiRssi", "firmwareVersion", "otaState"]) {
+      const value = message[key];
+      if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") info[key] = value;
+    }
+    return info;
+  }
+
+  private consumeRateLimit(socket: WebSocket, attachment: SocketAttachment): boolean {
+    const now = Date.now();
+    if (!attachment.rateWindowStartedAt || now - attachment.rateWindowStartedAt >= RATE_WINDOW_MS) {
+      attachment.rateWindowStartedAt = now;
+      attachment.rateCount = 0;
+    }
+    attachment.rateCount = (attachment.rateCount ?? 0) + 1;
+    this.updateAttachment(socket, attachment);
+    return attachment.rateCount <= RATE_LIMIT;
+  }
+
+  private async failAllPending(code: "DEVICE_OFFLINE" | "REQUEST_TIMEOUT", message: string): Promise<void> {
+    const pending = await this.ctx.storage.list<PendingRequest>({ prefix: PENDING_PREFIX });
+    for (const [key, item] of pending) {
+      this.sendToConnection(item.browserConnectionId, errorResponse(item.requestId, this.deviceId(), code, message));
+      await this.ctx.storage.delete(key);
+    }
+    await this.ctx.storage.deleteAlarm();
+  }
+
+  private async removeBrowserPending(connectionId: string): Promise<void> {
+    const pending = await this.ctx.storage.list<PendingRequest>({ prefix: PENDING_PREFIX });
+    for (const [key, item] of pending) if (item.browserConnectionId === connectionId) await this.ctx.storage.delete(key);
+    await this.scheduleNextAlarm();
+  }
+
+  private async scheduleNextAlarm(): Promise<void> {
+    const pending = await this.ctx.storage.list<PendingRequest>({ prefix: PENDING_PREFIX });
+    let next = Number.POSITIVE_INFINITY;
+    for (const item of pending.values()) next = Math.min(next, item.expiresAt);
+    if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next);
+    else await this.ctx.storage.deleteAlarm();
+  }
+
+  private async recordOffline(): Promise<void> {
+    const previous = await this.ctx.storage.get<DeviceStatusRecord>(STATUS_KEY);
+    await this.ctx.storage.put<DeviceStatusRecord>(STATUS_KEY, {
+      lastSeen: Date.now(),
+      protocolVersion: previous?.protocolVersion ?? null,
+      info: previous?.info ?? {}
+    });
+  }
+
+  private deviceId(): string {
+    for (const attachment of this.sessions.values()) if (attachment.deviceId) return attachment.deviceId;
+    return this.env.DEVICE_ID;
+  }
+
+  private deviceSocket(): WebSocket | null {
+    for (const [socket, attachment] of this.sessions) {
+      if (attachment.role === "device" && socket.readyState === WebSocket.OPEN) return socket;
+    }
+    return null;
+  }
+
+  private deviceSocketAttachment(): SocketAttachment | null {
+    for (const [socket, attachment] of this.sessions) {
+      if (attachment.role === "device" && socket.readyState === WebSocket.OPEN) return attachment;
+    }
+    return null;
+  }
+
+  private getAttachment(socket: WebSocket): SocketAttachment | null {
+    const cached = this.sessions.get(socket);
+    if (cached) return cached;
+    const restored = socket.deserializeAttachment() as SocketAttachment | null;
+    if (restored) this.sessions.set(socket, restored);
+    return restored;
+  }
+
+  private updateAttachment(socket: WebSocket, attachment: SocketAttachment): void {
+    socket.serializeAttachment(attachment);
+    this.sessions.set(socket, attachment);
+  }
+
+  private broadcast(message: unknown): void {
+    for (const [socket, attachment] of this.sessions) if (attachment.role === "browser") this.send(socket, message);
+  }
+
+  private sendToConnection(connectionId: string, message: unknown): void {
+    for (const [socket, attachment] of this.sessions) {
+      if (attachment.role === "browser" && attachment.connectionId === connectionId) {
+        this.send(socket, message);
+        return;
+      }
+    }
+  }
+
+  private sendProtocolError(socket: WebSocket, code: "INVALID_ARGUMENT" | "DEVICE_BUSY", message: string): void {
+    this.send(socket, { type: "error", error: { code, message } });
+  }
+
+  private send(socket: WebSocket, message: unknown): void {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    const encoded = JSON.stringify(message);
+    if (utf8Size(encoded) <= MAX_MESSAGE_BYTES) {
+      try { socket.send(encoded); } catch { /* connection closed between checks */ }
+    }
+  }
+
+  private close(socket: WebSocket, code: number, reason: string): void {
+    try { socket.close(code, reason); } catch { /* already closed */ }
+    this.sessions.delete(socket);
+  }
+}

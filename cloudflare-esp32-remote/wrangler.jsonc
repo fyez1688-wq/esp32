@@ -1,0 +1,48 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "cloudflare-esp32-remote",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-16",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "not_found_handling": "single-page-application"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "DEVICE_SESSIONS",
+        "class_name": "DeviceSession"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["DeviceSession"]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "FIRMWARE",
+      "bucket_name": "esp32-firmware"
+    }
+  ],
+  "vars": {
+    "DEVICE_ID": "esp32-s3-001",
+    "PROTOCOL_VERSION": "1",
+    "ADMIN_USERNAME": "admin",
+    "BROWSER_HOST": "esp32.pzq1688.com",
+    "DEVICE_HOST": "esp32-device.pzq1688.com",
+    "SESSION_TTL_SECONDS": "43200"
+  },
+  "observability": {
+    "enabled": true
+  }
+
+  // Custom domains are intentionally not enabled until DNS and account access
+  // are confirmed. After deployment, bind:
+  //   esp32.pzq1688.com
+  //   esp32-device.pzq1688.com
+}
