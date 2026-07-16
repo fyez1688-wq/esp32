@@ -10,6 +10,10 @@
 #define CLOUD_ALLOW_INSECURE_TLS 0
 #endif
 
+#ifndef CLOUD_RECONNECT_TEST_COUNT
+#define CLOUD_RECONNECT_TEST_COUNT 0
+#endif
+
 struct CloudClientConfig {
   bool enabled = false;
   String deviceId = "esp32-s3-001";
@@ -51,12 +55,22 @@ class CloudClient {
   bool authenticated_ = false;
   bool releasePending_ = false;
   bool ntpStarted_ = false;
+  bool ntpTimeLogged_ = false;
+  bool firstHeartbeatLogged_ = false;
   bool hadTransportForAttempt_ = false;
   uint8_t reconnectAttempt_ = 0;
   uint32_t reconnectAt_ = 0;
   uint32_t connectionStartedAt_ = 0;
   uint32_t lastHeartbeatAt_ = 0;
+  uint32_t lastStableLogAt_ = 0;
+  uint32_t authenticatedAt_ = 0;
   uint32_t lastNtpStartAt_ = 0;
+  uint16_t authenticatedConnectionCount_ = 0;
+#if CLOUD_RECONNECT_TEST_COUNT > 0
+  uint16_t reconnectTestDisconnectCount_ = 0;
+  uint32_t reconnectTestDisconnectAt_ = 0;
+  bool reconnectTestArmed_ = false;
+#endif
 
   bool configReady() const;
   bool timeReady() const;
@@ -66,7 +80,7 @@ class CloudClient {
   void scheduleReconnect(bool authenticationFailure);
   void onSocketEvent(uint8_t type, uint8_t *payload, size_t length);
   void sendAuthentication();
-  void sendHeartbeat();
+  bool sendHeartbeat();
   void handleText(const char *payload, size_t length);
 };
 #else

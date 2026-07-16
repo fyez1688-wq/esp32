@@ -7,8 +7,8 @@ import {
   READ_ONLY_ACTIONS,
   SCAN_REQUEST_TIMEOUT_MS,
   errorResponse,
-  isDeviceAuthMessage,
   isRequestMessage,
+  normalizeDeviceAuthMessage,
   parseJsonMessage,
   utf8Size
 } from "./protocol";
@@ -89,8 +89,13 @@ export class DeviceSession extends DurableObject<Env> {
   }
 
   async webSocketClose(socket: WebSocket, code: number, reason: string, wasClean: boolean): Promise<void> {
-    void code; void reason; void wasClean;
     const attachment = this.getAttachment(socket);
+    console.warn("websocket closed", {
+      role: attachment?.role ?? "unknown",
+      code,
+      reason: reason.slice(0, 80),
+      wasClean
+    });
     this.sessions.delete(socket);
     if (!attachment) return;
     if (attachment.role === "device") {
@@ -104,6 +109,7 @@ export class DeviceSession extends DurableObject<Env> {
 
   webSocketError(socket: WebSocket): void {
     const attachment = this.getAttachment(socket);
+    console.warn("websocket error", { role: attachment?.role ?? "unknown" });
     if (attachment?.role === "device") {
       this.ctx.waitUntil(this.recordOffline());
       this.ctx.waitUntil(this.failAllPending("DEVICE_OFFLINE", "设备离线"));
@@ -131,14 +137,22 @@ export class DeviceSession extends DurableObject<Env> {
     attachment: SocketAttachment,
     message: Record<string, unknown>
   ): Promise<void> {
-    if (!isDeviceAuthMessage(message) || message.deviceId !== attachment.deviceId || message.deviceId !== this.env.DEVICE_ID) {
+    const authMessage = normalizeDeviceAuthMessage(message, attachment.deviceId);
+    if (!authMessage || authMessage.deviceId !== attachment.deviceId || authMessage.deviceId !== this.env.DEVICE_ID) {
+      console.warn("device authentication rejected", { reason: "message_or_identity" });
       return this.close(socket, 4003, "Device authentication failed");
     }
     const nowSeconds = Math.floor(Date.now() / 1000);
-    if (Math.abs(nowSeconds - message.timestamp) > DEVICE_AUTH_SKEW_SECONDS || message.protocolVersion !== Number(this.env.PROTOCOL_VERSION)) {
+    if (Math.abs(nowSeconds - authMessage.timestamp) > DEVICE_AUTH_SKEW_SECONDS || authMessage.protocolVersion !== Number(this.env.PROTOCOL_VERSION)) {
+      console.warn("device authentication rejected", { reason: "time_or_protocol" });
       return this.close(socket, 4003, "Device authentication failed");
     }
-    if (!await verifyDeviceSignature(this.env.DEVICE_SECRET, message) || !await this.consumeNonce(message.nonce)) {
+    if (!await verifyDeviceSignature(this.env.DEVICE_SECRET, authMessage)) {
+      console.warn("device authentication rejected", { reason: "signature" });
+      return this.close(socket, 4003, "Device authentication failed");
+    }
+    if (!await this.consumeNonce(authMessage.nonce)) {
+      console.warn("device authentication rejected", { reason: "nonce" });
       return this.close(socket, 4003, "Device authentication failed");
     }
     for (const [existing, existingAttachment] of this.sessions) {
@@ -148,17 +162,17 @@ export class DeviceSession extends DurableObject<Env> {
       ...attachment,
       role: "device",
       authenticatedAt: Date.now(),
-      protocolVersion: message.protocolVersion
+      protocolVersion: authMessage.protocolVersion
     };
     this.updateAttachment(socket, authenticated);
     const status: DeviceStatusRecord = {
       lastSeen: Date.now(),
-      protocolVersion: message.protocolVersion,
+      protocolVersion: authMessage.protocolVersion,
       info: {}
     };
     await this.ctx.storage.put(STATUS_KEY, status);
     this.send(socket, { type: "device.auth.result", ok: true, protocolVersion: PROTOCOL_VERSION });
-    this.broadcast({ type: "event", deviceId: message.deviceId, event: "device.online", data: { protocolVersion: message.protocolVersion } });
+    this.broadcast({ type: "event", deviceId: authMessage.deviceId, event: "device.online", data: { protocolVersion: authMessage.protocolVersion } });
   }
 
   private async handleDeviceMessage(

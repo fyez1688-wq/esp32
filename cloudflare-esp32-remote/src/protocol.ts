@@ -67,6 +67,34 @@ export function isDeviceAuthMessage(value: Record<string, unknown>): value is Re
     typeof value.signature === "string" && /^[a-fA-F0-9]{64}$/.test(value.signature);
 }
 
+export function normalizeDeviceAuthMessage(
+  value: Record<string, unknown>,
+  connectionDeviceId: string
+): DeviceAuthMessage | null {
+  if (isDeviceAuthMessage(value)) return value;
+  if (value.t !== "a" || typeof value.s !== "number" || !Number.isInteger(value.s) ||
+      typeof value.n !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(value.n) ||
+      typeof value.v !== "number" || !Number.isInteger(value.v) ||
+      typeof value.h !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value.h)) return null;
+  try {
+    const binary = atob(value.h.replaceAll("-", "+").replaceAll("_", "/") + "=");
+    if (binary.length !== 32) return null;
+    const signature = [...binary]
+      .map(char => char.charCodeAt(0).toString(16).padStart(2, "0"))
+      .join("");
+    return {
+      type: "device.auth",
+      deviceId: connectionDeviceId,
+      timestamp: value.s,
+      nonce: value.n,
+      protocolVersion: value.v,
+      signature
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function isRequestMessage(value: Record<string, unknown>): value is Record<string, unknown> & RequestMessage {
   return value.type === "request" &&
     typeof value.requestId === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(value.requestId) &&

@@ -23,6 +23,16 @@
       "new_sqlite_classes": ["DeviceSession"]
     }
   ],
+  "routes": [
+    {
+      "pattern": "esp32.pzq1688.com",
+      "custom_domain": true
+    },
+    {
+      "pattern": "esp32-device.pzq1688.com",
+      "custom_domain": true
+    }
+  ],
   "r2_buckets": [
     {
       "binding": "FIRMWARE",
@@ -40,9 +50,4 @@
   "observability": {
     "enabled": true
   }
-
-  // Custom domains are intentionally not enabled until DNS and account access
-  // are confirmed. After deployment, bind:
-  //   esp32.pzq1688.com
-  //   esp32-device.pzq1688.com
 }

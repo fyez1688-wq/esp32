@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_MESSAGE_BYTES, isRequestMessage, parseJsonMessage } from "../src/protocol";
+import { MAX_MESSAGE_BYTES, isRequestMessage, normalizeDeviceAuthMessage, parseJsonMessage } from "../src/protocol";
 
 describe("cloud protocol", () => {
   it("accepts a valid read request envelope", () => {
@@ -28,5 +28,21 @@ describe("cloud protocol", () => {
       protocolVersion: 1,
       payload: {}
     })).toBe(false);
+  });
+
+  it("normalizes compact device authentication with connection-bound identity", () => {
+    expect(normalizeDeviceAuthMessage({
+      t: "a",
+      s: 1_784_210_000,
+      n: "0123456789abcdef0123456789abcdef",
+      v: 1,
+      h: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }, "esp32-s3-001")).toMatchObject({
+      type: "device.auth",
+      deviceId: "esp32-s3-001",
+      timestamp: 1_784_210_000,
+      protocolVersion: 1,
+      signature: "0".repeat(64)
+    });
   });
 });

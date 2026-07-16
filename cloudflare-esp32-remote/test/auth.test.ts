@@ -36,6 +36,11 @@ describe("authentication primitives", () => {
     expect(await verifyPasswordRecord("wrong password", record)).toBe(false);
   });
 
+  it("rejects PBKDF2 records above the Workers runtime limit without throwing", async () => {
+    const record = (await passwordRecord("correct password")).replace("$1000$", "$100001$");
+    await expect(verifyPasswordRecord("correct password", record)).resolves.toBe(false);
+  });
+
   it("signs, verifies and expires HttpOnly session content", async () => {
     const token = await createSessionCookie("admin", "session-secret", 60, 1_000_000);
     expect((await verifySessionCookie(token, "session-secret", 1_001_000))?.username).toBe("admin");

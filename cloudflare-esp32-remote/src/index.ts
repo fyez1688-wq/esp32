@@ -12,6 +12,9 @@ import type { Env, SessionClaims } from "./types";
 export { DeviceSession };
 
 const SESSION_COOKIE = "esp32_session";
+// Bump only when an unauthenticated pre-production Durable Object instance must
+// be retired. The previous object and its storage remain intact.
+const DEVICE_SESSION_GENERATION = "stage3-20260716c";
 
 function json(data: unknown, status = 200, headers: HeadersInit = {}): Response {
   return Response.json(data, {
@@ -34,7 +37,9 @@ function isExpectedHost(actual: string, expected: string): boolean {
 }
 
 function deviceStub(env: Env, deviceId: string): DurableObjectStub {
-  return env.DEVICE_SESSIONS.get(env.DEVICE_SESSIONS.idFromName(deviceId));
+  return env.DEVICE_SESSIONS.get(
+    env.DEVICE_SESSIONS.idFromName(`${DEVICE_SESSION_GENERATION}:${deviceId}`)
+  );
 }
 
 async function handleLogin(request: Request, env: Env): Promise<Response> {

@@ -3,6 +3,7 @@ import type { SessionClaims } from "./types";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+const MAX_PBKDF2_ITERATIONS = 100_000;
 
 function toBase64Url(bytes: Uint8Array): string {
   let binary = "";
@@ -65,7 +66,8 @@ export async function verifyDeviceSignature(secret: string, message: DeviceAuthM
 export async function verifyPasswordRecord(password: string, record: string): Promise<boolean> {
   const [algorithm, iterationsText, saltText, hashText] = record.split("$");
   const iterations = Number(iterationsText);
-  if (algorithm !== "pbkdf2-sha256" || !Number.isInteger(iterations) || iterations < 1 || !saltText || !hashText) {
+  if (algorithm !== "pbkdf2-sha256" || !Number.isInteger(iterations) ||
+      iterations < 1 || iterations > MAX_PBKDF2_ITERATIONS || !saltText || !hashText) {
     return false;
   }
   let salt: Uint8Array;

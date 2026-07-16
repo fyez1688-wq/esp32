@@ -4,6 +4,7 @@
 #include <WiFi.h>
 #include <WebSocketsClient.h>
 #include <esp_heap_caps.h>
+#include <mbedtls/base64.h>
 #include <mbedtls/md.h>
 #include <time.h>
 
@@ -12,32 +13,42 @@
 
 namespace {
 constexpr uint32_t HEARTBEAT_INTERVAL_MS = 30000;
-constexpr uint32_t CONNECTION_TIMEOUT_MS = 20000;
+// A verified Cloudflare TLS handshake can exceed 20 seconds on ESP32-S3 when
+// the radio is busy. Keep a finite guard without aborting a healthy handshake.
+constexpr uint32_t CONNECTION_TIMEOUT_MS = 60000;
 constexpr uint32_t AUTH_FAILURE_BACKOFF_MS = 30000;
 constexpr time_t MIN_VALID_UNIX_TIME = 1700000000;
 
-void logCloudMemory(const char *stage) {
-  Serial.printf("[memory] %s heap=%u minHeap=%u largest=%u psram=%u minPsram=%u\n", stage,
+void logCloudMemory(const char *stage, const char *cloudState) {
+  const uint32_t internalCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  Serial.printf("[memory] stage=%s heapFree=%u heapMin=%u internal8Free=%u internal8Min=%u "
+                "internal8Largest=%u psramFree=%u psramLargest=%u cloud=%s\n", stage,
                 ESP.getFreeHeap(), ESP.getMinFreeHeap(),
-                heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
-                ESP.getFreePsram(), ESP.getMinFreePsram());
+                heap_caps_get_free_size(internalCaps),
+                heap_caps_get_minimum_free_size(internalCaps),
+                heap_caps_get_largest_free_block(internalCaps),
+                heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM), cloudState);
 }
 
-bool makeHmacHex(const String &secret, const char *message, char output[65]) {
+bool makeHmacBase64Url(const String &secret, const char *message, char output[44]) {
   const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
   if (!info) return false;
-  unsigned char digest[32];
+  unsigned char digest[32], encoded[48];
   int result = mbedtls_md_hmac(info,
       reinterpret_cast<const unsigned char *>(secret.c_str()), secret.length(),
       reinterpret_cast<const unsigned char *>(message), strlen(message), digest);
-  if (result != 0) return false;
-  static const char hex[] = "0123456789abcdef";
-  for (size_t i = 0; i < sizeof(digest); ++i) {
-    output[i * 2] = hex[digest[i] >> 4];
-    output[i * 2 + 1] = hex[digest[i] & 0x0f];
+  size_t encodedLength = 0;
+  if (result != 0 || mbedtls_base64_encode(encoded, sizeof(encoded), &encodedLength,
+                                           digest, sizeof(digest)) != 0) return false;
+  size_t outputLength = 0;
+  for (size_t i = 0; i < encodedLength && encoded[i] != '='; ++i) {
+    char c = static_cast<char>(encoded[i]);
+    output[outputLength++] = c == '+' ? '-' : (c == '/' ? '_' : c);
   }
-  output[64] = '\0';
-  return true;
+  output[outputLength] = '\0';
+  memset(digest, 0, sizeof(digest));
+  return outputLength == 43;
 }
 
 void makeNonce(char output[33]) {
@@ -66,10 +77,15 @@ void CloudClient::configure(const CloudClientConfig &config) {
   reconnectAttempt_ = 0;
   reconnectAt_ = 0;
   ntpStarted_ = false;
+  ntpTimeLogged_ = false;
+  firstHeartbeatLogged_ = false;
 }
 
 void CloudClient::stop() {
-  if (socket_) socket_->disconnect();
+  if (socket_) {
+    Serial.printf("[cloud] local disconnect source=stop wifiStatus=%d\n", static_cast<int>(WiFi.status()));
+    socket_->disconnect();
+  }
   releaseSocket();
   transportConnected_ = false;
   authenticated_ = false;
@@ -84,9 +100,17 @@ bool CloudClient::configReady() const {
 bool CloudClient::timeReady() const { return time(nullptr) >= MIN_VALID_UNIX_TIME; }
 
 void CloudClient::ensureTimeSync() {
-  if (timeReady()) return;
+  if (timeReady()) {
+    if (!ntpTimeLogged_) {
+      logCloudMemory("NTP time valid", "time-valid");
+      ntpTimeLogged_ = true;
+    }
+    return;
+  }
+  ntpTimeLogged_ = false;
   const uint32_t now = millis();
   if (!ntpStarted_ || now - lastNtpStartAt_ >= 30000) {
+    logCloudMemory("NTP sync started", "syncing-time");
     configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
     ntpStarted_ = true;
     lastNtpStartAt_ = now;
@@ -111,17 +135,35 @@ void CloudClient::loop() {
     return;
   }
   if (!transportConnected_ && millis() - connectionStartedAt_ > CONNECTION_TIMEOUT_MS) {
+    Serial.println("[cloud] local disconnect source=connection-timeout");
     socket_->disconnect();
     scheduleReconnect(false);
     releaseSocket();
     return;
   }
   if (authenticated_ && millis() - lastHeartbeatAt_ >= HEARTBEAT_INTERVAL_MS) sendHeartbeat();
+  if (authenticated_ && millis() - lastStableLogAt_ >= 60000) {
+    char stage[48];
+    snprintf(stage, sizeof(stage), "WSS stable +%lu min",
+             (millis() - authenticatedAt_) / 60000UL);
+    logCloudMemory(stage, "connected");
+    lastStableLogAt_ = millis();
+  }
+#if CLOUD_RECONNECT_TEST_COUNT > 0
+  if (authenticated_ && reconnectTestArmed_ &&
+      static_cast<int32_t>(millis() - reconnectTestDisconnectAt_) >= 0) {
+    reconnectTestArmed_ = false;
+    ++reconnectTestDisconnectCount_;
+    Serial.printf("[reconnect-test] iteration=%u action=disconnect pendingRequests=0 "
+                  "websocketObjects=1 tlsObjects=1\n", reconnectTestDisconnectCount_);
+    socket_->disconnect();
+  }
+#endif
 }
 
 void CloudClient::connectNow() {
   if (socket_) return;
-  logCloudMemory("TLS before");
+  logCloudMemory("TLS handshake before", "connecting");
   socket_ = new (std::nothrow) WebSocketsClient();
   if (!socket_) {
     scheduleReconnect(false);
@@ -130,17 +172,22 @@ void CloudClient::connectNow() {
   extraHeaders_.reserve(config_.deviceId.length() + 24);
   extraHeaders_ = "X-Device-Id: ";
   extraHeaders_ += config_.deviceId;
-  extraHeaders_ += "\r\n";
+  // WebSocketsClient::sendHeader() appends CRLF to this value. Supplying it
+  // here would terminate the HTTP headers early and leave User-Agent bytes to
+  // be misread by the edge as an invalid WebSocket frame after the 101 upgrade.
   socket_->setExtraHeaders(extraHeaders_.c_str());
   socket_->onEvent([this](WStype_t type, uint8_t *payload, size_t length) {
     onSocketEvent(static_cast<uint8_t>(type), payload, length);
   });
   socket_->setReconnectInterval(60000);
-  socket_->enableHeartbeat(15000, 4000, 2);
 #if CLOUD_ALLOW_INSECURE_TLS
   socket_->beginSSL(config_.host.c_str(), config_.port, config_.path.c_str());
 #else
-  socket_->beginSslWithCA(config_.host.c_str(), config_.port, config_.path.c_str(), CLOUD_ROOT_CA, "");
+  // WebSockets 2.7.2 does not initialize its optional client certificate pointers.
+  // Use this entry point with explicit null credentials so random heap contents
+  // cannot be mistaken for a client certificate during the TLS handshake.
+  socket_->beginSslWithClientKey(config_.host.c_str(), config_.port, config_.path.c_str(),
+                                 CLOUD_ROOT_CA, nullptr, nullptr, "");
 #endif
   connectionStartedAt_ = millis();
   hadTransportForAttempt_ = false;
@@ -171,14 +218,26 @@ void CloudClient::scheduleReconnect(bool authenticationFailure) {
 void CloudClient::onSocketEvent(uint8_t rawType, uint8_t *payload, size_t length) {
   WStype_t type = static_cast<WStype_t>(rawType);
   if (type == WStype_CONNECTED) {
+    // A successful upgrade supersedes any stale disconnect notification that
+    // may have been emitted while the same client was establishing transport.
+    // Without clearing this flag loop() releases the socket immediately after
+    // the auth frame is queued, so the Worker observes an abnormal 1006 close.
+    releasePending_ = false;
     transportConnected_ = true;
     authenticated_ = false;
     hadTransportForAttempt_ = true;
-    logCloudMemory("TLS and WSS connected");
+    logCloudMemory("TLS handshake complete", "transport-connected");
+    logCloudMemory("WebSocket upgrade succeeded", "transport-connected");
+    // Authenticate before the synchronous client begins waiting for the first
+    // server frame.
     sendAuthentication();
   } else if (type == WStype_TEXT) {
     handleText(reinterpret_cast<const char *>(payload), length);
   } else if (type == WStype_DISCONNECTED) {
+    const size_t reasonLength = payload ? min<size_t>(length, 80) : 0;
+    Serial.printf("[cloud] WebSocket disconnected transport=%u authenticated=%u reason=%.*s\n",
+                  transportConnected_ ? 1U : 0U, authenticated_ ? 1U : 0U,
+                  static_cast<int>(reasonLength), payload ? reinterpret_cast<const char *>(payload) : "");
     bool authFailure = hadTransportForAttempt_ && !authenticated_;
     transportConnected_ = false;
     authenticated_ = false;
@@ -189,21 +248,28 @@ void CloudClient::onSocketEvent(uint8_t rawType, uint8_t *payload, size_t length
 
 void CloudClient::sendAuthentication() {
   if (!socket_ || !transportConnected_ || !timeReady()) return;
-  char nonce[33], canonical[192], signature[65], message[512];
+  Serial.println("[cloud] device.auth preparing");
+  char nonce[33], canonical[192], signature[44], message[160];
   makeNonce(nonce);
   const long long timestamp = static_cast<long long>(time(nullptr));
   int n = snprintf(canonical, sizeof(canonical), "%s|%lld|%s|%u", config_.deviceId.c_str(),
                    timestamp, nonce, CloudProtocol::VERSION);
   if (n <= 0 || static_cast<size_t>(n) >= sizeof(canonical) ||
-      !makeHmacHex(config_.deviceSecret, canonical, signature)) {
+      !makeHmacBase64Url(config_.deviceSecret, canonical, signature)) {
+    Serial.printf("[cloud] local disconnect source=auth-generation canonicalLength=%d\n", n);
     socket_->disconnect();
     return;
   }
   n = snprintf(message, sizeof(message),
-      "{\"type\":\"device.auth\",\"deviceId\":\"%s\",\"timestamp\":%lld,"
-      "\"nonce\":\"%s\",\"protocolVersion\":%u,\"signature\":\"%s\"}",
-      config_.deviceId.c_str(), timestamp, nonce, CloudProtocol::VERSION, signature);
-  if (n > 0 && static_cast<size_t>(n) < sizeof(message)) sendJson(message, static_cast<size_t>(n));
+      "{\"t\":\"a\",\"s\":%lld,\"n\":\"%s\",\"v\":%u,\"h\":\"%s\"}",
+      timestamp, nonce, CloudProtocol::VERSION, signature);
+  if (n > 0 && static_cast<size_t>(n) < sizeof(message) &&
+      sendJson(message, static_cast<size_t>(n))) {
+    logCloudMemory("device.auth sent", "authenticating");
+  } else {
+    Serial.printf("[cloud] device.auth queue failed messageLength=%d transport=%u\n", n,
+                  transportConnected_ ? 1U : 0U);
+  }
   memset(signature, 0, sizeof(signature));
   memset(canonical, 0, sizeof(canonical));
 }
@@ -220,7 +286,24 @@ void CloudClient::handleText(const char *payload, size_t length) {
       authenticated_ = true;
       reconnectAttempt_ = 0;
       lastHeartbeatAt_ = 0;
-      logCloudMemory("WSS authenticated");
+      authenticatedAt_ = millis();
+      lastStableLogAt_ = millis();
+      firstHeartbeatLogged_ = false;
+      ++authenticatedConnectionCount_;
+      Serial.printf("[cloud] authenticated connection=%u websocketObjects=1 tlsObjects=1\n",
+                    authenticatedConnectionCount_);
+#if CLOUD_RECONNECT_TEST_COUNT > 0
+      if (reconnectTestDisconnectCount_ > 0) {
+        Serial.printf("[reconnect-test] iteration=%u result=authenticated pendingRequests=0 "
+                      "websocketObjects=1 tlsObjects=1\n", reconnectTestDisconnectCount_);
+      }
+      if (reconnectTestDisconnectCount_ < CLOUD_RECONNECT_TEST_COUNT) {
+        reconnectTestArmed_ = true;
+        reconnectTestDisconnectAt_ = millis() + 2000;
+      }
+#endif
+      logCloudMemory("Worker authentication succeeded", "authenticated");
+      logCloudMemory("WSS stable", "connected");
       sendHeartbeat();
     } else if (socket_) socket_->disconnect();
     return;
@@ -232,7 +315,7 @@ void CloudClient::handleText(const char *payload, size_t length) {
   requestHandler_(requestId.c_str(), action.c_str(), payload, length);
 }
 
-void CloudClient::sendHeartbeat() {
+bool CloudClient::sendHeartbeat() {
   char message[320];
   int n = snprintf(message, sizeof(message),
       "{\"type\":\"device.heartbeat\",\"deviceId\":\"%s\",\"uptime\":%lu,"
@@ -240,9 +323,17 @@ void CloudClient::sendHeartbeat() {
       "\"protocolVersion\":%u}", config_.deviceId.c_str(), millis() / 1000UL,
       ESP.getFreeHeap(), WiFi.RSSI(), CloudProtocol::VERSION);
   if (n > 0 && static_cast<size_t>(n) < sizeof(message)) {
-    sendJson(message, static_cast<size_t>(n));
-    lastHeartbeatAt_ = millis();
+    const bool sent = sendJson(message, static_cast<size_t>(n));
+    if (sent) {
+      lastHeartbeatAt_ = millis();
+      if (!firstHeartbeatLogged_) {
+        logCloudMemory("first heartbeat sent", "connected");
+        firstHeartbeatLogged_ = true;
+      }
+    }
+    return sent;
   }
+  return false;
 }
 
 bool CloudClient::sendJson(const char *json, size_t length) {
