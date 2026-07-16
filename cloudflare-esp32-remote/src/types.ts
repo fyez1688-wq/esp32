@@ -43,7 +43,7 @@ export interface OperationRecord {
   operationId: string;
   deviceId: string;
   action: string;
-  state: "accepted" | "applying" | "device_disconnected" | "waiting_reconnect" | "validating_cloud" | "validation_failed" | "committed" | "rolling_back" | "rolled_back" | "failed" | "timeout";
+  state: "accepted" | "device_accepted" | "connecting_wifi" | "waiting_ip" | "applying" | "device_disconnected" | "waiting_reconnect" | "validating_cloud" | "validation_failed" | "committed" | "rolling_back" | "rolled_back" | "failed" | "timeout";
   targetSsid?: string;
   createdAt: number;
   updatedAt: number;

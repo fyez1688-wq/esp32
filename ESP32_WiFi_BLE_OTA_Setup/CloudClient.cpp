@@ -434,6 +434,27 @@ bool CloudClient::sendCancelled(const char *targetRequestId, bool ok, bool opera
   return sent;
 }
 
+bool CloudClient::sendOperationUpdate(const char *operationId, const char *state, const char *messageText) {
+  if (!operationId || !state || !authenticated_) return false;
+  String message = "{\"type\":\"event\",\"deviceId\":\"";
+  message += config_.deviceId;
+  message += "\",\"event\":\"operation.update\",\"operationId\":\"";
+  message += operationId;
+  message += "\",\"data\":{\"state\":\"";
+  message += state;
+  message += "\",\"message\":\"";
+  if (messageText) for (size_t i = 0; messageText[i]; ++i) {
+    const char c = messageText[i];
+    if (c == '\\' || c == '"') message += '\\';
+    if (static_cast<uint8_t>(c) >= 0x20) message += c;
+  }
+  message += "\"}}";
+  if (message.length() > CloudProtocol::MAX_MESSAGE_BYTES) return false;
+  const bool sent = sendJson(message.c_str(), message.length());
+  message = "";
+  return sent;
+}
+
 const char *CloudClient::statusText() const {
   if (!config_.enabled) return "disabled";
   if (!configReady()) return "not configured";

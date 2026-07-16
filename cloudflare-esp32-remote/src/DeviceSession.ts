@@ -253,6 +253,18 @@ export class DeviceSession extends DurableObject<Env> {
       return;
     }
     if (message.type === "event" && typeof message.event === "string") {
+      if (message.event === "operation.update" && typeof message.operationId === "string" && message.data && typeof message.data === "object") {
+        const operation = await this.ctx.storage.get<OperationRecord>(OPERATION_PREFIX + message.operationId);
+        const data = message.data as Record<string, unknown>;
+        if (operation && typeof data.state === "string" && !TERMINAL_OPERATION_STATES.has(operation.state)) {
+          operation.state = data.state as OperationRecord["state"];
+          operation.updatedAt = Date.now();
+          if (typeof data.message === "string") operation.message = data.message;
+          await this.ctx.storage.put(OPERATION_PREFIX + message.operationId, operation);
+          this.broadcast({ type: "event", deviceId: attachment.deviceId, event: "operation.update", operationId: message.operationId, data: { state: operation.state, message: operation.message } });
+        }
+        return;
+      }
       if (message.event === "response.chunk" && typeof message.requestId === "string") {
         const pending = await this.ctx.storage.get<PendingRequest>(PENDING_PREFIX + message.requestId);
         if (pending) this.sendToConnection(pending.browserConnectionId, message);
