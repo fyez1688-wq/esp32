@@ -100,6 +100,11 @@ const worker: ExportedHandler<Env> = {
       if (deviceId !== env.DEVICE_ID) return json({ error: "FORBIDDEN" }, 403);
       return deviceStub(env, deviceId).fetch("https://device-session/state");
     }
+    if (url.pathname.startsWith("/api/operations/")) {
+      if (!await requireBrowserSession(request, env)) return json({ error: "NOT_AUTHENTICATED" }, 401);
+      const operationId = decodeURIComponent(url.pathname.slice("/api/operations/".length));
+      return deviceStub(env, env.DEVICE_ID).fetch(`https://device-session/operation/${encodeURIComponent(operationId)}`);
+    }
     if (url.pathname.startsWith("/api/")) return json({ error: "NOT_FOUND" }, 404);
     return env.ASSETS.fetch(request);
   }
