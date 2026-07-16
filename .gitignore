@@ -1,0 +1,26 @@
+# Arduino build output
+.build/
+**/build/
+*.bin
+*.elf
+*.map
+
+# Node / Wrangler output
+node_modules/
+.wrangler/
+dist/
+coverage/
+.dev.vars
+.env
+.env.*
+!.env.example
+
+# Local secrets and generated credentials
+*.secret
+secrets/
+
+# Editor / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
