@@ -43,10 +43,12 @@ export interface OperationRecord {
   operationId: string;
   deviceId: string;
   action: string;
-  state: "accepted" | "applying" | "device_disconnected" | "waiting_reconnect" | "validating_cloud" | "committed" | "rolling_back" | "rolled_back" | "failed" | "timeout";
+  state: "accepted" | "applying" | "device_disconnected" | "waiting_reconnect" | "validating_cloud" | "validation_failed" | "committed" | "rolling_back" | "rolled_back" | "failed" | "timeout";
   targetSsid?: string;
   createdAt: number;
   updatedAt: number;
+  startedAt?: number;
+  validationDeadline?: number;
   expectedDisconnect: boolean;
   message?: string;
   result?: Record<string, unknown>;
