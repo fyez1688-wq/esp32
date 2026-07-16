@@ -1,4 +1,12 @@
 /* ESP32_WiFi_BLE_OTA_Setup - Board: ESP32S3 Dev Module */
+#ifndef ENABLE_CLOUD_REMOTE
+#define ENABLE_CLOUD_REMOTE 1
+#endif
+
+#ifndef CLOUD_ALLOW_INSECURE_TLS
+#define CLOUD_ALLOW_INSECURE_TLS 0
+#endif
+
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Preferences.h>
