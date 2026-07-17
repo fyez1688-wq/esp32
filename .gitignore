@@ -1,27 +1,21 @@
-# Arduino build output
+# Local ESP32 build output
+.build-*/
 .build/
-**/build/
-**/build-*/
+build/
+dist/
 *.bin
 *.elf
 *.map
 
-# Node / Wrangler output
+# Diagnostic captures may contain device/network metadata
+diagnostics/
+
+# JavaScript dependencies and local secrets
 node_modules/
-.wrangler/
-dist/
-coverage/
-.dev.vars
 .env
 .env.*
 !.env.example
+.dev.vars
 
-# Local secrets and generated credentials
-*.secret
-secrets/
-
-# Editor / OS files
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
+# Local tool/runtime caches
+.wrangler/
