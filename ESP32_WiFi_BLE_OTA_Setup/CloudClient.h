@@ -40,6 +40,8 @@ class CloudClient {
   bool isTransportConnected() const { return transportConnected_; }
   bool isAuthenticated() const { return authenticated_; }
   uint16_t authenticatedConnectionCount() const { return authenticatedConnectionCount_; }
+  uint8_t reconnectAttempt() const { return reconnectAttempt_; }
+  uint32_t reconnectRemaining() const { const int32_t remaining = static_cast<int32_t>(reconnectAt_ - millis()); return remaining > 0 ? static_cast<uint32_t>(remaining) : 0; }
   bool isTlsConnecting() const { return socket_ != nullptr && !transportConnected_; }
   const char *statusText() const;
   bool sendJson(const char *json, size_t length);
